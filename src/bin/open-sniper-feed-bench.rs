@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
             chain_id: 4663,
             allowed_signers: HashSet::from([signer]),
             reconnect_initial: Duration::from_millis(250),
+            telemetry: None,
         },
         sender,
     ));

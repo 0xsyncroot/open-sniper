@@ -13,12 +13,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use open_sniper::{
     config::{Config, load_private_key},
-    detector::Detector,
-    feed::{FeedOptions, run as run_feed},
+    detector::{Detector, LaunchCandidate},
+    feed::{FeedBlock, FeedOptions, run as run_feed},
     nonce::NonceManager,
-    risk::{TokenAssessment, analyze},
+    risk::{RiskDecision, TokenAssessment, analyze},
     signer::LocalSigner,
     submit::{RpcClient, submit_async, verify_executor},
+    telemetry::{
+        HealthLevel, LifecycleState, OpportunityStatus, StageTimings, Telemetry, TelemetryEvent,
+    },
     tx::{SnipeCall, TransactionTemplate},
 };
 use tokio::{
@@ -82,7 +85,7 @@ fn init_logging(verbose: bool) {
     let default = if verbose {
         "open_sniper=debug"
     } else {
-        "open_sniper=warn"
+        "open_sniper=error"
     };
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into()))
@@ -129,6 +132,14 @@ async fn setup(config: &Config, signer: &LocalSigner) -> Result<()> {
         }
     }
     println!("[OK] V4 contracts");
+    let (_telemetry, telemetry_worker) = Telemetry::start(
+        config.telemetry_file.clone(),
+        config.telemetry_capacity,
+        config.telemetry_flush_interval,
+        config.telemetry_max_bytes,
+    )?;
+    drop(telemetry_worker);
+    println!("[OK] Telemetry {}", config.telemetry_file.display());
     println!("\nREADY");
     Ok(())
 }
@@ -240,6 +251,7 @@ fn spawn_background_state(
     nonce: Arc<NonceManager>,
     initial_balance: U256,
     initial_gas_price: u128,
+    telemetry: Telemetry,
 ) -> watch::Receiver<ChainSnapshot> {
     let (sender, receiver) = watch::channel(ChainSnapshot {
         balance: initial_balance,
@@ -267,7 +279,14 @@ fn spawn_background_state(
                         return;
                     }
                 }
-                Err(error) => tracing::warn!(%error, "background RPC state refresh failed"),
+                Err(error) => {
+                    telemetry.try_record(TelemetryEvent::Health {
+                        component: "background_rpc",
+                        level: HealthLevel::Warn,
+                        message: error.to_string(),
+                    });
+                    tracing::warn!(%error, "background RPC state refresh failed");
+                }
             }
             sleep(Duration::from_secs(1)).await;
         }
@@ -281,10 +300,25 @@ async fn snipe(
     target: Address,
     dry_run: bool,
 ) -> Result<()> {
+    let (telemetry, _telemetry_worker) = Telemetry::start(
+        config.telemetry_file.clone(),
+        config.telemetry_capacity,
+        config.telemetry_flush_interval,
+        config.telemetry_max_bytes,
+    )?;
     println!("Target: {target}");
     println!("Wallet: {}", signer.address());
     println!("Buy amount: {} ETH", format_ether(config.buy_amount));
+    println!("Telemetry: {}", config.telemetry_file.display());
 
+    let preloaded = preload(config, signer, target).await;
+    if let Err(error) = &preloaded {
+        telemetry.try_record(TelemetryEvent::Health {
+            component: "preload",
+            level: HealthLevel::Error,
+            message: error.to_string(),
+        });
+    }
     let (
         rpc,
         sequencer,
@@ -295,13 +329,14 @@ async fn snipe(
         token_decimals,
         initial_balance,
         initial_gas_price,
-    ) = preload(config, signer, target).await?;
+    ) = preloaded?;
     let background = spawn_background_state(
         rpc.clone(),
         signer.address(),
         nonce.clone(),
         initial_balance,
         initial_gas_price,
+        telemetry.clone(),
     );
     let mut detector = Detector::new(
         target,
@@ -315,14 +350,25 @@ async fn snipe(
         chain_id: config.chain_id,
         allowed_signers: config.feed_signers.clone(),
         reconnect_initial: config.feed_reconnect_initial,
+        telemetry: Some(telemetry.clone()),
     };
+    let feed_telemetry = telemetry.clone();
     tokio::spawn(async move {
         if let Err(error) = run_feed(feed_options, feed_sender).await {
+            feed_telemetry.try_record(TelemetryEvent::Health {
+                component: "sequencer_feed",
+                level: HealthLevel::Error,
+                message: error.to_string(),
+            });
             tracing::error!(%error, "feed task stopped");
         }
     });
     println!("\nConnected to sequencer feed");
     println!("WAITING: token launch");
+    telemetry.try_record(TelemetryEvent::Lifecycle {
+        state: LifecycleState::Waiting,
+        target,
+    });
 
     while let Some(block) = feed_receiver.recv().await {
         if !block.live {
@@ -334,17 +380,51 @@ async fn snipe(
                 Ok(Some(candidate)) => candidate,
                 Ok(None) => continue,
                 Err(error) => {
+                    let detected_at = Instant::now();
+                    let timings =
+                        stage_timings(&block, detection_start, detected_at, None, None, None);
+                    telemetry.try_record(opportunity_event(
+                        OpportunityStatus::Rejected,
+                        target,
+                        block.sequence,
+                        transaction.hash,
+                        config,
+                        None,
+                        None,
+                        None,
+                        Some(error.to_string()),
+                        timings,
+                    ));
                     println!("REJECTED: {error}");
                     return Ok(());
                 }
             };
             let detected_at = Instant::now();
-            println!("DETECTED: V4 pool launch");
-            println!("ANALYZING");
             let risk_start = Instant::now();
             let decision = match analyze(config, &candidate, &token) {
                 Ok(decision) => decision,
                 Err(error) => {
+                    let decision_at = Instant::now();
+                    let timings = stage_timings(
+                        &block,
+                        detection_start,
+                        detected_at,
+                        Some((risk_start, decision_at)),
+                        None,
+                        None,
+                    );
+                    telemetry.try_record(opportunity_event(
+                        OpportunityStatus::Rejected,
+                        target,
+                        block.sequence,
+                        transaction.hash,
+                        config,
+                        Some(&candidate),
+                        None,
+                        None,
+                        Some(error.to_string()),
+                        timings,
+                    ));
                     println!("REJECTED: {error}");
                     return Ok(());
                 }
@@ -352,6 +432,26 @@ async fn snipe(
             let decision_at = Instant::now();
             let snapshot = background.borrow().clone();
             if snapshot.updated_at.elapsed() > Duration::from_secs(3) {
+                let reason = "background RPC state is stale";
+                telemetry.try_record(opportunity_event(
+                    OpportunityStatus::Rejected,
+                    target,
+                    block.sequence,
+                    transaction.hash,
+                    config,
+                    Some(&candidate),
+                    Some(&decision),
+                    None,
+                    Some(reason.into()),
+                    stage_timings(
+                        &block,
+                        detection_start,
+                        detected_at,
+                        Some((risk_start, decision_at)),
+                        None,
+                        None,
+                    ),
+                ));
                 println!("REJECTED: background RPC state is stale");
                 return Ok(());
             }
@@ -360,6 +460,26 @@ async fn snipe(
                 .unwrap_or(snapshot.gas_price.saturating_mul(2));
             let worst_gas = U256::from(config.max_gas_limit) * U256::from(max_fee);
             if snapshot.balance < decision.max_spend.saturating_add(worst_gas) {
+                let reason = "refreshed wallet balance cannot cover spend plus gas ceiling";
+                telemetry.try_record(opportunity_event(
+                    OpportunityStatus::Rejected,
+                    target,
+                    block.sequence,
+                    transaction.hash,
+                    config,
+                    Some(&candidate),
+                    Some(&decision),
+                    None,
+                    Some(reason.into()),
+                    stage_timings(
+                        &block,
+                        detection_start,
+                        detected_at,
+                        Some((risk_start, decision_at)),
+                        None,
+                        None,
+                    ),
+                ));
                 println!("REJECTED: refreshed wallet balance cannot cover spend plus gas ceiling");
                 return Ok(());
             }
@@ -386,22 +506,58 @@ async fn snipe(
             let encode_start = Instant::now();
             let mut current_template = template.clone();
             current_template.max_fee_per_gas = max_fee;
-            let signed = current_template.sign_snipe(signer, reserved_nonce, &call)?;
+            let signed = match current_template.sign_snipe(signer, reserved_nonce, &call) {
+                Ok(signed) => signed,
+                Err(error) => {
+                    let signed_at = Instant::now();
+                    telemetry.try_record(opportunity_event(
+                        OpportunityStatus::Rejected,
+                        target,
+                        block.sequence,
+                        transaction.hash,
+                        config,
+                        Some(&candidate),
+                        Some(&decision),
+                        None,
+                        Some(format!("transaction signing failed: {error}")),
+                        stage_timings(
+                            &block,
+                            detection_start,
+                            detected_at,
+                            Some((risk_start, decision_at)),
+                            Some((encode_start, signed_at)),
+                            None,
+                        ),
+                    ));
+                    println!("REJECTED: transaction signing failed: {error}");
+                    return Ok(());
+                }
+            };
             let signed_at = Instant::now();
-
-            print_decision(config, &candidate, &decision, dry_run);
-            print_metrics(
-                block.received_at,
-                block.decoded_at,
-                detection_start,
-                detected_at,
-                risk_start,
-                decision_at,
-                encode_start,
-                signed_at,
-                None,
-            );
             if dry_run {
+                let timings = stage_timings(
+                    &block,
+                    detection_start,
+                    detected_at,
+                    Some((risk_start, decision_at)),
+                    Some((encode_start, signed_at)),
+                    None,
+                );
+                telemetry.try_record(opportunity_event(
+                    OpportunityStatus::DryRun,
+                    target,
+                    block.sequence,
+                    transaction.hash,
+                    config,
+                    Some(&candidate),
+                    Some(&decision),
+                    Some(signed.hash),
+                    None,
+                    timings.clone(),
+                ));
+                println!("DETECTED: V4 pool launch");
+                print_dry_run_decision(config, &candidate, &decision);
+                print_metrics(&timings);
                 println!(
                     "DRY RUN: signed transaction {} was not broadcast",
                     signed.hash
@@ -409,34 +565,111 @@ async fn snipe(
                 return Ok(());
             }
 
-            println!("\nSUBMITTING");
+            // No console or file I/O is allowed between signing and spawning the
+            // direct sequencer request. Telemetry begins only after submit_async.
             let send_started = Instant::now();
             let mut submission = submit_async(signed.clone(), sequencer, fallback);
-            println!("SUBMITTED: {}", signed.hash);
-            print_metrics(
-                block.received_at,
-                block.decoded_at,
+            let timings = stage_timings(
+                &block,
                 detection_start,
                 detected_at,
-                risk_start,
-                decision_at,
-                encode_start,
-                signed_at,
+                Some((risk_start, decision_at)),
+                Some((encode_start, signed_at)),
                 Some(send_started),
             );
-            let response_task = tokio::spawn(async move {
-                while let Some((endpoint, result)) = submission.responses.recv().await {
-                    match result {
-                        Ok(hash) => tracing::info!(%endpoint, %hash, "submission accepted"),
-                        Err(error) => tracing::warn!(%endpoint, %error, "submission rejected"),
+            telemetry.try_record(opportunity_event(
+                OpportunityStatus::SubmissionStarted,
+                target,
+                block.sequence,
+                transaction.hash,
+                config,
+                Some(&candidate),
+                Some(&decision),
+                Some(signed.hash),
+                None,
+                timings.clone(),
+            ));
+            let response_telemetry = telemetry.clone();
+            let signal_received_at = block.received_at;
+            let signed_hash = signed.hash;
+            let pool_id = candidate.pool.key.id();
+            let hook = candidate.pool.key.hooks;
+            let active_liquidity = candidate.pool.liquidity;
+            let average_premium_bps = decision.average_price_premium_bps;
+            let response_timings = timings;
+            let mut response_task = tokio::spawn(async move {
+                let mut report_printed = false;
+                while let Some(response) = submission.responses.recv().await {
+                    let accepted = response.result.is_ok();
+                    let error = response.result.as_ref().err().map(ToString::to_string);
+                    response_telemetry.try_record(TelemetryEvent::Submission {
+                        endpoint: response.endpoint.clone(),
+                        tx_hash: signed_hash,
+                        accepted,
+                        error,
+                        signal_to_request_start_us: elapsed_us(
+                            signal_received_at,
+                            response.started_at,
+                        ),
+                        request_us: elapsed_us(response.started_at, response.completed_at),
+                        signal_to_response_us: elapsed_us(
+                            signal_received_at,
+                            response.completed_at,
+                        ),
+                    });
+                    if !report_printed {
+                        println!("\nDETECTED: V4 pool launch");
+                        println!("Pool: {pool_id}");
+                        println!("Liquidity: PASS (active {active_liquidity})");
+                        if hook == Address::ZERO {
+                            println!("Hook: PASS (zero address, empty hookData)");
+                        } else {
+                            println!("Hook: PASS ({hook})");
+                        }
+                        println!("Price: PASS (average premium {average_premium_bps} bps)");
+                        println!("Risk: PASS");
+                        print_metrics(&response_timings);
+                        report_printed = true;
+                    }
+                    match response.result {
+                        Ok(hash) => println!("SUBMITTED: {hash} via {}", response.endpoint),
+                        Err(error) => {
+                            println!("SUBMISSION REJECTED by {}: {error}", response.endpoint)
+                        }
                     }
                 }
             });
-            watch_receipt(&rpc, signed.hash, token_decimals).await?;
-            response_task.abort();
+            // Yield immediately with no console/file I/O so the newly spawned
+            // sequencer request can be polled before receipt verification.
+            tokio::task::yield_now().await;
+            let receipt_result = watch_receipt(&rpc, signed.hash, token_decimals, &telemetry).await;
+            if tokio::time::timeout(config.request_timeout, &mut response_task)
+                .await
+                .is_err()
+            {
+                response_task.abort();
+                telemetry.try_record(TelemetryEvent::Health {
+                    component: "submission",
+                    level: HealthLevel::Warn,
+                    message: format!("{}: submission response task timed out", signed.hash),
+                });
+            }
+            telemetry.try_record(TelemetryEvent::Lifecycle {
+                state: LifecycleState::ShuttingDown,
+                target,
+            });
+            if telemetry.dropped_events() != 0 {
+                println!("Telemetry dropped events: {}", telemetry.dropped_events());
+            }
+            receipt_result?;
             return Ok(());
         }
     }
+    telemetry.try_record(TelemetryEvent::Health {
+        component: "sequencer_feed",
+        level: HealthLevel::Error,
+        message: "feed task ended".into(),
+    });
     Err(anyhow!("sequencer feed task ended"))
 }
 
@@ -471,11 +704,10 @@ async fn run_replay(config: &Config, signer: &LocalSigner, fixture: PathBuf) -> 
     Ok(())
 }
 
-fn print_decision(
+fn print_dry_run_decision(
     config: &Config,
     candidate: &open_sniper::detector::LaunchCandidate,
     decision: &open_sniper::risk::RiskDecision,
-    dry: bool,
 ) {
     println!("\nPool: {}", candidate.pool.key.id());
     println!("Liquidity: PASS (active {})", candidate.pool.liquidity);
@@ -494,68 +726,127 @@ fn print_decision(
         decision.average_price_premium_bps
     );
     println!("Risk: PASS");
-    if dry {
-        println!("Predicted amountOut: {}", decision.simulation.amount_out);
-        println!("Launch sqrtPriceX96: {}", decision.launch_sqrt_price_x96);
-        println!("Hard sqrtPriceLimitX96: {}", decision.sqrt_price_limit_x96);
-        println!(
-            "Final sqrtPriceX96: {}",
-            decision.simulation.final_sqrt_price_x96
-        );
-        println!("Final tick: {}", decision.simulation.final_tick);
-        println!("Price impact: {} bps", decision.final_price_impact_bps);
-        println!("minOut absolute: {}", decision.min_amount_out_absolute);
-        println!("minOut simulation: {}", decision.min_amount_out_simulation);
-        println!("minAmountOut: {}", decision.min_amount_out);
-        println!(
-            "Probe in/returned: {}/{}",
-            decision.probe_amount_in, decision.probe_quote_returned
-        );
-        println!("Main amount in: {}", decision.main_amount_in);
+    println!("Predicted amountOut: {}", decision.simulation.amount_out);
+    println!("Launch sqrtPriceX96: {}", decision.launch_sqrt_price_x96);
+    println!("Hard sqrtPriceLimitX96: {}", decision.sqrt_price_limit_x96);
+    println!(
+        "Final sqrtPriceX96: {}",
+        decision.simulation.final_sqrt_price_x96
+    );
+    println!("Final tick: {}", decision.simulation.final_tick);
+    println!("Price impact: {} bps", decision.final_price_impact_bps);
+    println!("minOut absolute: {}", decision.min_amount_out_absolute);
+    println!("minOut simulation: {}", decision.min_amount_out_simulation);
+    println!("minAmountOut: {}", decision.min_amount_out);
+    println!(
+        "Probe in/returned: {}/{}",
+        decision.probe_amount_in, decision.probe_quote_returned
+    );
+    println!("Main amount in: {}", decision.main_amount_in);
+}
+
+fn stage_timings(
+    block: &FeedBlock,
+    detection_start: Instant,
+    detected: Instant,
+    risk: Option<(Instant, Instant)>,
+    encoding: Option<(Instant, Instant)>,
+    send_started: Option<Instant>,
+) -> StageTimings {
+    StageTimings {
+        feed_decode_us: elapsed_us(block.received_at, block.decoded_at),
+        decoded_to_inspect_us: elapsed_us(block.decoded_at, detection_start),
+        detect_us: elapsed_us(detection_start, detected),
+        risk_us: risk.map(|(start, end)| elapsed_us(start, end)),
+        encode_sign_us: encoding.map(|(start, end)| elapsed_us(start, end)),
+        signal_to_send_us: send_started.map(|send| elapsed_us(block.received_at, send)),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn print_metrics(
-    received: Instant,
-    decoded: Instant,
-    detection_start: Instant,
-    detected: Instant,
-    risk_start: Instant,
-    decision: Instant,
-    encode_start: Instant,
-    signed: Instant,
-    send_started: Option<Instant>,
-) {
-    println!(
-        "\ndecode:    {:>8} µs",
-        decoded.duration_since(received).as_micros()
-    );
-    println!(
-        "detect:    {:>8} µs",
-        detected.duration_since(detection_start).as_micros()
-    );
-    println!(
-        "simulate+risk:{:>5} µs",
-        decision.duration_since(risk_start).as_micros()
-    );
-    println!(
-        "encode+sign:{:>6} µs",
-        signed.duration_since(encode_start).as_micros()
-    );
-    if let Some(send) = send_started {
-        println!(
-            "signal→send:{:>7} µs",
-            send.duration_since(received).as_micros()
-        );
+fn opportunity_event(
+    status: OpportunityStatus,
+    target: Address,
+    sequence: u64,
+    launch_tx_hash: B256,
+    config: &Config,
+    candidate: Option<&LaunchCandidate>,
+    decision: Option<&RiskDecision>,
+    signed_tx_hash: Option<B256>,
+    reason: Option<String>,
+    timings: StageTimings,
+) -> TelemetryEvent {
+    TelemetryEvent::Opportunity {
+        status,
+        target,
+        sequence,
+        launch_tx_hash,
+        pool_id: candidate.map(|candidate| candidate.pool.key.id()),
+        hook: candidate.map(|candidate| candidate.pool.key.hooks),
+        currency0: candidate.map(|candidate| candidate.pool.key.currency0),
+        currency1: candidate.map(|candidate| candidate.pool.key.currency1),
+        fee: candidate.map(|candidate| candidate.pool.key.fee),
+        tick_spacing: candidate.map(|candidate| candidate.pool.key.tick_spacing),
+        zero_for_one: candidate.map(|candidate| candidate.direction.zero_for_one),
+        positions: candidate.map(|candidate| candidate.positions),
+        signed_tx_hash,
+        expected_hook_codehash: config.hook.expected_codehash,
+        sell_probe_enabled: config.enable_sell_probe,
+        amount_in: config.buy_amount,
+        predicted_amount_out: decision.map(|decision| decision.simulation.amount_out),
+        min_amount_out: decision.map(|decision| decision.min_amount_out),
+        launch_sqrt_price_x96: decision.map(|decision| decision.launch_sqrt_price_x96),
+        final_sqrt_price_x96: decision.map(|decision| decision.simulation.final_sqrt_price_x96),
+        final_tick: decision.map(|decision| decision.simulation.final_tick),
+        ticks_crossed: decision.map(|decision| decision.simulation.ticks_crossed),
+        average_price_premium_bps: decision.map(|decision| decision.average_price_premium_bps),
+        final_price_impact_bps: decision.map(|decision| decision.final_price_impact_bps),
+        reason,
+        timings,
     }
 }
 
-async fn watch_receipt(rpc: &RpcClient, hash: B256, token_decimals: u8) -> Result<()> {
+fn elapsed_us(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
+}
+
+fn print_metrics(timings: &StageTimings) {
+    println!("\ndecode:    {:>8} µs", timings.feed_decode_us);
+    println!("detect:    {:>8} µs", timings.detect_us);
+    if let Some(risk) = timings.risk_us {
+        println!("simulate+risk:{risk:>5} µs");
+    }
+    if let Some(sign) = timings.encode_sign_us {
+        println!("encode+sign:{sign:>6} µs");
+    }
+    if let Some(signal_to_send) = timings.signal_to_send_us {
+        println!("signal→send:{signal_to_send:>7} µs");
+    }
+}
+
+async fn watch_receipt(
+    rpc: &RpcClient,
+    hash: B256,
+    token_decimals: u8,
+    telemetry: &Telemetry,
+) -> Result<()> {
     for _ in 0..120 {
-        if let Some(receipt) = rpc.receipt(hash).await? {
+        let receipt = match rpc.receipt(hash).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                telemetry.try_record(TelemetryEvent::Health {
+                    component: "receipt_watcher",
+                    level: HealthLevel::Warn,
+                    message: format!("{hash}: {error}"),
+                });
+                return Err(error);
+            }
+        };
+        if let Some(receipt) = receipt {
             let success = receipt.status.as_deref() == Some("0x1");
             let status = if success { "CONFIRMED" } else { "REVERTED" };
+            let mut spent = None;
+            let mut received = None;
             println!(
                 "{status}: block {} gas {}",
                 receipt.block_number.as_deref().unwrap_or("unknown"),
@@ -570,17 +861,19 @@ async fn watch_receipt(rpc: &RpcClient, hash: B256, token_decimals: u8) -> Resul
                 {
                     let data = hex::decode(log.data.strip_prefix("0x").unwrap_or(&log.data))?;
                     if data.len() >= 64 {
-                        let spent = U256::from_be_slice(&data[..32]);
-                        let received = U256::from_be_slice(&data[32..64]);
+                        let bought_spent = U256::from_be_slice(&data[..32]);
+                        let bought_received = U256::from_be_slice(&data[32..64]);
+                        spent = Some(bought_spent);
+                        received = Some(bought_received);
                         println!("Bought:");
-                        println!("Spent: {} ETH", format_ether(spent));
+                        println!("Spent: {} ETH", format_ether(bought_spent));
                         println!(
                             "Received: {} TOKEN",
-                            format_units(received, token_decimals)?
+                            format_units(bought_received, token_decimals)?
                         );
-                        if !received.is_zero() {
+                        if !bought_received.is_zero() {
                             let scale = U256::from(10).pow(U256::from(token_decimals));
-                            let average_x18 = spent * scale / received;
+                            let average_x18 = bought_spent * scale / bought_received;
                             println!(
                                 "Average price: {} ETH/TOKEN",
                                 format_units(average_x18, 18)?
@@ -589,9 +882,23 @@ async fn watch_receipt(rpc: &RpcClient, hash: B256, token_decimals: u8) -> Resul
                     }
                 }
             }
+            telemetry.try_record(TelemetryEvent::Receipt {
+                tx_hash: hash,
+                status: status.into(),
+                block_number: receipt.block_number,
+                gas_used: receipt.gas_used,
+                spent,
+                received,
+            });
             return Ok(());
         }
         sleep(Duration::from_millis(500)).await;
     }
-    bail!("receipt not available before timeout; transaction may still be pending")
+    let reason = "receipt not available before timeout; transaction may still be pending";
+    telemetry.try_record(TelemetryEvent::Health {
+        component: "receipt_watcher",
+        level: HealthLevel::Warn,
+        message: format!("{hash}: {reason}"),
+    });
+    bail!(reason)
 }

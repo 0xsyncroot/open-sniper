@@ -15,6 +15,7 @@ use open_sniper::{
     hook::{HookPolicy, decode_hook_data},
     risk::{TokenAssessment, analyze},
     signer::LocalSigner,
+    telemetry::{LifecycleState, Telemetry, TelemetryEvent},
     tx::{SnipeCall, TransactionTemplate},
     v4::{
         math::{
@@ -272,6 +273,29 @@ fn run() -> Result<()> {
             black_box(decode_hook_data(black_box(&hook_hex)).unwrap());
         }),
     );
+    let telemetry_path = std::env::temp_dir().join(format!(
+        "open-sniper-benchmark-{}.jsonl",
+        std::process::id()
+    ));
+    let telemetry_capacity = iterations()
+        .saturating_add(WARMUP_ITERATIONS)
+        .saturating_add(1_024);
+    let (telemetry, telemetry_worker) = Telemetry::start(
+        telemetry_path.clone(),
+        telemetry_capacity,
+        Duration::from_secs(60),
+        67_108_864,
+    )?;
+    let telemetry_event = TelemetryEvent::Lifecycle {
+        state: LifecycleState::Waiting,
+        target: Address::with_last_byte(1),
+    };
+    print_stats(
+        "telemetry try_send",
+        measure(|| telemetry.try_record(black_box(telemetry_event.clone()))),
+    );
+    drop(telemetry_worker);
+    std::fs::remove_file(telemetry_path).ok();
 
     println!("\n[D] Executor transaction construction");
     print_stats(
@@ -472,5 +496,9 @@ fn benchmark_config(enable_sell_probe: bool, token_hash: B256) -> Config {
         max_ticks_crossed: 8,
         feed_reconnect_initial: Duration::from_millis(250),
         request_timeout: Duration::from_secs(5),
+        telemetry_file: std::env::temp_dir().join("open-sniper-benchmark.jsonl"),
+        telemetry_capacity: 4096,
+        telemetry_flush_interval: Duration::from_millis(250),
+        telemetry_max_bytes: 67_108_864,
     }
 }

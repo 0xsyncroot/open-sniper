@@ -36,6 +36,21 @@ Khởi đầu hợp lý:
 - chạy binary local bằng systemd, không chạy trực tiếp từ S3/EFS;
 - nếu benchmark production, pin hot process/task vào CPU và tránh chạy build trên cùng instance.
 
+Cho service user quyền ghi telemetry trên local EBS, không ghi hot log lên EFS/S3:
+
+```bash
+sudo install -d -o open-sniper -g open-sniper -m 0700 /var/log/open-sniper
+```
+
+Và đặt một lần trong `.env`:
+
+```env
+TELEMETRY_FILE=/var/log/open-sniper/open-sniper.jsonl
+```
+
+Writer nền tự đặt file `0600`, buffer/rotate local; việc ship file sang CloudWatch/S3 nếu cần phải
+chạy ở agent/process khác để không chen vào hot task.
+
 Sau khi launch instance, phải chạy benchmark lại tại chính host đó. Kết quả từ probe bên ngoài chỉ
 dùng để chọn region ban đầu.
 

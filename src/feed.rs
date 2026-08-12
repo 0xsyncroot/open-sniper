@@ -14,7 +14,10 @@ use serde_json::Value;
 use tokio::{sync::mpsc, time::sleep};
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
-use crate::decoder::{DecodedTx, decode_l2_message};
+use crate::{
+    decoder::{DecodedTx, decode_l2_message},
+    telemetry::{HealthLevel, Telemetry, TelemetryEvent},
+};
 
 const FEED_PREFIX: &[u8] = b"Arbitrum Nitro Feed:";
 const LIVE_MAX_AGE: Duration = Duration::from_secs(3);
@@ -36,6 +39,7 @@ pub struct FeedOptions {
     pub chain_id: u64,
     pub allowed_signers: HashSet<Address>,
     pub reconnect_initial: Duration,
+    pub telemetry: Option<Telemetry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +98,13 @@ pub async fn run(options: FeedOptions, output: mpsc::Sender<FeedBlock>) -> Resul
         match consume_connection(&options, &output, &mut last_sequence, &mut last_hash).await {
             Ok(()) => backoff = options.reconnect_initial,
             Err(error) => {
+                if let Some(telemetry) = &options.telemetry {
+                    telemetry.try_record(TelemetryEvent::Health {
+                        component: "sequencer_feed",
+                        level: HealthLevel::Warn,
+                        message: error.to_string(),
+                    });
+                }
                 tracing::warn!(%error, "sequencer feed disconnected");
                 sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(8));
@@ -118,6 +129,13 @@ async fn consume_connection(
     let (socket, _) = connect_async(request)
         .await
         .with_context(|| format!("connect sequencer feed {}", options.url))?;
+    if let Some(telemetry) = &options.telemetry {
+        telemetry.try_record(TelemetryEvent::Health {
+            component: "sequencer_feed",
+            level: HealthLevel::Info,
+            message: "connected".into(),
+        });
+    }
     tracing::info!("connected to sequencer feed");
     let (_, mut reader) = socket.split();
 

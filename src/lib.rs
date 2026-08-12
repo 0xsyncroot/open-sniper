@@ -7,6 +7,7 @@ pub mod nonce;
 pub mod risk;
 pub mod signer;
 pub mod submit;
+pub mod telemetry;
 pub mod tx;
 pub mod v4;
 

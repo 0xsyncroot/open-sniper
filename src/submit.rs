@@ -1,7 +1,7 @@
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, U256, keccak256};
@@ -43,7 +43,15 @@ pub struct RpcLog {
 
 #[derive(Debug)]
 pub struct Submission {
-    pub responses: mpsc::Receiver<(String, Result<B256>)>,
+    pub responses: mpsc::Receiver<SubmissionResponse>,
+}
+
+#[derive(Debug)]
+pub struct SubmissionResponse {
+    pub endpoint: String,
+    pub result: Result<B256>,
+    pub started_at: Instant,
+    pub completed_at: Instant,
 }
 
 impl RpcClient {
@@ -227,10 +235,11 @@ fn spawn_send(
     client: RpcClient,
     raw: Vec<u8>,
     expected: B256,
-    sender: mpsc::Sender<(String, Result<B256>)>,
+    sender: mpsc::Sender<SubmissionResponse>,
 ) {
     tokio::spawn(async move {
         let label = client.label();
+        let started_at = Instant::now();
         let result = client.send_raw(&raw).await.and_then(|hash| {
             if hash == expected {
                 Ok(hash)
@@ -238,7 +247,15 @@ fn spawn_send(
                 bail!("RPC returned mismatched transaction hash {hash}")
             }
         });
-        let _ = sender.send((label, result)).await;
+        let completed_at = Instant::now();
+        let _ = sender
+            .send(SubmissionResponse {
+                endpoint: label,
+                result,
+                started_at,
+                completed_at,
+            })
+            .await;
     });
 }
 

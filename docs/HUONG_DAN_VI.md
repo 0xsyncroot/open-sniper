@@ -142,7 +142,8 @@ sẽ revert toàn bộ.
 ```
 
 Lệnh này kiểm tra private key, wallet, chain ID, RPC, WebSocket feed, sequencer RPC, balance,
-executor owner/PoolManager và bytecode các địa chỉ V4. Nó không gửi giao dịch.
+executor owner/PoolManager, bytecode các địa chỉ V4 và khả năng mở telemetry JSONL permission
+`0600`. Nó không gửi giao dịch.
 
 ### Chờ launch và mua thật
 
@@ -172,9 +173,39 @@ chờ một launch mới. Đó không phải là chế độ quét pool lịch s
 ./target/release/open-sniper replay fixtures/feed/standard_position_manager_launch.json
 ```
 
-Replay giải mã frame đã lưu và chạy detector nhưng không broadcast. Mỗi WebSocket frame được lưu
-trên một dòng JSON. Fixture synthetic có thể bỏ chữ ký; capture thật có `signatureV2` sẽ được xác
-minh.
+Replay giải mã frame đã lưu và chạy detector nhưng không broadcast. File capture do người vận hành
+lưu riêng, mỗi WebSocket frame trên một dòng JSON; telemetry mặc định không ghi raw frame để tránh
+I/O và dung lượng lớn. Fixture synthetic có thể bỏ chữ ký; capture thật có `signatureV2` sẽ được
+xác minh.
+
+### Telemetry không chặn hot path
+
+Mặc định không cần cấu hình thêm:
+
+```env
+TELEMETRY_FILE=logs/open-sniper.jsonl
+TELEMETRY_CAPACITY=4096
+TELEMETRY_FLUSH_MS=250
+TELEMETRY_MAX_BYTES=67108864
+```
+
+Sau khi ký, code gọi `submit_async` trước mọi console/file output. Event sau đó được đưa vào bounded
+queue bằng `try_send`; queue đầy hoặc writer lỗi thì bỏ event và tăng `dropped_events_total`, tuyệt
+đối không chờ. Một OS thread riêng serialize JSONL, dùng buffer 64 KiB, flush mỗi 250 ms, permission
+`0600` và rotate ở 64 MiB sang `open-sniper.jsonl.1`. Không log private key hoặc signed raw
+transaction.
+
+Các field dùng để audit/cải tiến gồm sequence, launch tx, PoolId, hook, reject reason, predicted
+output, `feed_decode_us`, `detect_us`, `risk_us`, `encode_sign_us`, `signal_to_send_us`, latency
+từng submission endpoint, receipt/gas/spent/received và tổng event bị drop.
+
+```bash
+tail -f logs/open-sniper.jsonl
+jq 'select(.event == "opportunity" or .event == "submission")' logs/open-sniper.jsonl
+```
+
+Console live chỉ báo cáo sau khi endpoint đã phản hồi. `--verbose` bật tracing đồng bộ để chẩn đoán,
+không dùng khi chạy production cần latency thấp.
 
 ### Benchmark
 
@@ -190,6 +221,7 @@ cargo run --release --bin open-sniper-bench -- 20000
 - launch detection;
 - V4 exact-input math;
 - encode + secp256k1 signing;
+- non-blocking telemetry `try_send`;
 - pipeline decision→signed và decode→detect→signed.
 
 WebSocket/network arrival, xác minh chữ ký feed, TLS và thời gian sequencer nhận giao dịch không nằm

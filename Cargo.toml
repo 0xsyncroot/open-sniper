@@ -1,6 +1,6 @@
 [package]
 name = "open-sniper"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Strict low-latency Uniswap V4 launch sniper for Robinhood Chain"

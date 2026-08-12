@@ -80,6 +80,7 @@ sequencer RPC, balance, executor bytecode/owner/PoolManager, and configured V4/W
 [OK] Executor
 [OK] Balance 0.10 ETH
 [OK] V4 contracts
+[OK] Telemetry logs/open-sniper.jsonl
 
 READY
 ```
@@ -164,6 +165,25 @@ and contract configuration are loaded before waiting. The hot task measures real
 detection, simulation/risk, encoding/signing, and signal-to-send durations. The identical signed raw
 transaction can be sent concurrently to `SEQUENCER_RPC` and `FALLBACK_SUBMIT_RPC`.
 
+Live status/file I/O never runs between signing and submission. The direct sequencer request is
+spawned first; structured events are then offered with non-blocking `try_send` to a bounded queue,
+and console reporting waits for a submission response. A dedicated OS thread writes JSONL in
+64 KiB batches to `logs/open-sniper.jsonl`, flushes every 250 ms, uses mode `0600`, and rotates at
+64 MiB to `.jsonl.1`. If the queue is full or the writer has failed, telemetry is dropped and
+counted instead of delaying the trade. No private key or signed raw transaction is logged.
+
+Useful production checks:
+
+```bash
+tail -f logs/open-sniper.jsonl
+jq 'select(.event == "opportunity" or .event == "submission")' logs/open-sniper.jsonl
+```
+
+The JSONL records launch/pool/hook/transaction hashes, reject reasons, predicted output,
+`signal_to_send_us`, per-endpoint request/response latency, receipt status, gas, spend/received, and
+the cumulative dropped-event count. `--verbose` enables synchronous diagnostic tracing and should
+not be used for latency-sensitive production runs.
+
 V4 math covers sqrt-price math, TickMath, exact-input swap steps, fees, initialized tick traversal,
 and liquidity crossing. Hard maximum-price calculations use integer rational arithmetic; they do not
 derive safety from a manipulable current quote or an HTTP price API.
@@ -193,7 +213,7 @@ cargo run --release --bin open-sniper-bench -- 20000
 
 The report contains min/p50/p95/p99/mean for in-memory feed decoding, raw transaction decoding,
 launch detection, real YARD replay/rejection, V4 math, sell-probe risk paths, hook-data sizes,
-encoding/signing, and combined pipelines. A second read-only benchmark measures signed live-feed
+non-blocking telemetry enqueue, encoding/signing, and combined pipelines. A second read-only benchmark measures signed live-feed
 decode and warm public/sequencer endpoint RTT:
 
 ```bash

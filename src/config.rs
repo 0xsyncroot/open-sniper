@@ -1,4 +1,4 @@
-use std::{collections::HashSet, env, str::FromStr, time::Duration};
+use std::{collections::HashSet, env, path::PathBuf, str::FromStr, time::Duration};
 
 use alloy_primitives::{Address, B256, U256, utils::parse_ether};
 use anyhow::{Context, Result, bail};
@@ -45,6 +45,10 @@ pub struct Config {
     pub max_ticks_crossed: u32,
     pub feed_reconnect_initial: Duration,
     pub request_timeout: Duration,
+    pub telemetry_file: PathBuf,
+    pub telemetry_capacity: usize,
+    pub telemetry_flush_interval: Duration,
+    pub telemetry_max_bytes: u64,
 }
 
 impl Config {
@@ -93,6 +97,10 @@ impl Config {
             max_ticks_crossed: parse_or("MAX_TICKS_CROSSED", 8)?,
             feed_reconnect_initial: Duration::from_millis(parse_or("FEED_RECONNECT_MS", 250)?),
             request_timeout: Duration::from_millis(parse_or("RPC_TIMEOUT_MS", 5000)?),
+            telemetry_file: PathBuf::from(defaulted("TELEMETRY_FILE", "logs/open-sniper.jsonl")),
+            telemetry_capacity: parse_or("TELEMETRY_CAPACITY", 4096)?,
+            telemetry_flush_interval: Duration::from_millis(parse_or("TELEMETRY_FLUSH_MS", 250)?),
+            telemetry_max_bytes: parse_or("TELEMETRY_MAX_BYTES", 67_108_864)?,
         };
 
         if cfg.buy_amount.is_zero() {
@@ -106,6 +114,15 @@ impl Config {
         }
         if cfg.feed_signers.is_empty() {
             bail!("FEED_SIGNERS must contain at least one L1-verified sequencer signer");
+        }
+        if cfg.telemetry_capacity == 0 {
+            bail!("TELEMETRY_CAPACITY must be greater than zero");
+        }
+        if cfg.telemetry_flush_interval.is_zero() {
+            bail!("TELEMETRY_FLUSH_MS must be greater than zero");
+        }
+        if cfg.telemetry_max_bytes < 1_048_576 {
+            bail!("TELEMETRY_MAX_BYTES must be at least 1048576");
         }
         Ok(cfg)
     }

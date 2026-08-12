@@ -2,4 +2,5 @@
 /target/
 /contracts/cache/
 /contracts/out/
+/logs/
 *.log
