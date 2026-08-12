@@ -1,0 +1,5 @@
+/.env
+/target/
+/contracts/cache/
+/contracts/out/
+*.log

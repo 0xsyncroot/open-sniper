@@ -1,0 +1,9 @@
+[
+  {"name":"normal_v4_pool","expected":"accept","enforced_by":"rust_simulator_and_executor"},
+  {"name":"no_liquidity","expected":"reject","enforced_by":"rust_simulator"},
+  {"name":"thin_liquidity","expected":"reject","enforced_by":"rust_hard_price_limit"},
+  {"name":"unknown_hook","expected":"reject","enforced_by":"rust_strict_risk_and_executor_codehash"},
+  {"name":"transfer_tax_token","expected":"reject","enforced_by":"executor_real_balance_guard"},
+  {"name":"sell_restricted_token","expected":"reject","enforced_by":"executor_atomic_sell_probe"},
+  {"name":"price_moves_before_execution","expected":"revert","enforced_by":"executor_sqrt_price_limit_and_full_input_guard"}
+]
