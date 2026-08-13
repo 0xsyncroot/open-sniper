@@ -1,68 +1,19 @@
-use std::collections::HashSet;
-
-use alloy_primitives::{B256, U256, keccak256};
+use alloy_primitives::{B256, U256};
 use anyhow::{Context, Result, bail};
 
 use crate::{
     config::Config,
-    detector::LaunchCandidate,
+    detector::{LaunchCandidate, LaunchSource},
     v4::{
         math::{
             absolute_min_amount_out, average_price_premium_bps, price_impact_bps,
-            simulation_min_amount_out, sqrt_price_limit,
+            simulation_min_amount_out, sqrt_price_deviation_bps, sqrt_price_limit,
         },
-        simulator::{SimulationResult, simulate_exact_input, simulate_sell_probe_then_buy},
+        simulator::{
+            SimulationResult, apply_output_fee, simulate_exact_input, simulate_sell_probe_then_buy,
+        },
     },
 };
-
-#[derive(Clone, Debug)]
-pub struct TokenAssessment {
-    pub codehash: B256,
-    pub bytecode_len: usize,
-    pub proxy_or_delegatecall: bool,
-    pub allowlisted: bool,
-}
-
-impl TokenAssessment {
-    #[must_use]
-    pub fn from_bytecode(bytecode: &[u8], known_hashes: &HashSet<B256>) -> Self {
-        let codehash = keccak256(bytecode);
-        const MINIMAL_PROXY_PREFIX: &[u8] =
-            &[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
-        const MINIMAL_PROXY_SUFFIX: &[u8] = &[
-            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
-            0xf3,
-        ];
-        let proxy_or_delegatecall = bytecode
-            .windows(MINIMAL_PROXY_PREFIX.len())
-            .any(|part| part == MINIMAL_PROXY_PREFIX)
-            || bytecode
-                .windows(MINIMAL_PROXY_SUFFIX.len())
-                .any(|part| part == MINIMAL_PROXY_SUFFIX)
-            || has_delegatecall_opcode(bytecode);
-        Self {
-            codehash,
-            bytecode_len: bytecode.len(),
-            proxy_or_delegatecall,
-            allowlisted: known_hashes.contains(&codehash),
-        }
-    }
-}
-
-fn has_delegatecall_opcode(bytecode: &[u8]) -> bool {
-    let mut cursor = 0;
-    while cursor < bytecode.len() {
-        let opcode = bytecode[cursor];
-        if opcode == 0xf4 {
-            return true;
-        }
-        cursor += 1;
-        if (0x60..=0x7f).contains(&opcode) {
-            cursor = cursor.saturating_add(usize::from(opcode - 0x5f));
-        }
-    }
-    false
-}
 
 #[derive(Clone, Debug)]
 pub struct RiskDecision {
@@ -78,30 +29,49 @@ pub struct RiskDecision {
     pub max_spend: U256,
     pub average_price_premium_bps: u32,
     pub final_price_impact_bps: u32,
+    pub expected_hook_codehash: B256,
 }
 
-pub fn analyze(
-    config: &Config,
-    candidate: &LaunchCandidate,
-    token: &TokenAssessment,
-) -> Result<RiskDecision> {
-    if token.bytecode_len == 0 {
-        bail!("target token has no deployed bytecode");
-    }
-    if token.proxy_or_delegatecall {
-        bail!("unexpected proxy/delegatecall token implementation");
-    }
-    if !token.allowlisted {
-        bail!("unknown token implementation codehash {}", token.codehash);
-    }
-    config
-        .hook
-        .validate_candidate(candidate.pool.key.hooks, candidate.pool.key.fee)?;
+pub fn analyze(config: &Config, candidate: &LaunchCandidate) -> Result<RiskDecision> {
+    let (reference_sqrt, locked_quote, output_fee_bps, expected_hook_codehash) = match &candidate
+        .source
+    {
+        LaunchSource::DirectV4 => {
+            config
+                .hook
+                .validate_candidate(candidate.pool.key.hooks, candidate.pool.key.fee)?;
+            (
+                candidate.pool.sqrt_price_x96,
+                U256::ZERO,
+                0,
+                config.hook.executor_codehash(candidate.pool.key.hooks),
+            )
+        }
+        LaunchSource::Verified {
+            reference_sqrt_price_x96,
+            locked_quote,
+            hook_codehash,
+            hook_output_fee_bps,
+            ..
+        } => {
+            let deviation =
+                sqrt_price_deviation_bps(candidate.pool.sqrt_price_x96, *reference_sqrt_price_x96)?;
+            if deviation > config.max_pool_seed_deviation_bps {
+                bail!("graduated pool seed price deviates from its verified curve price");
+            }
+            (
+                *reference_sqrt_price_x96,
+                *locked_quote,
+                *hook_output_fee_bps,
+                *hook_codehash,
+            )
+        }
+    };
     if candidate.pool.lp_fee >= 1_000_000 {
         bail!("unsupported dynamic or excessive LP fee");
     }
 
-    let launch_sqrt = candidate.pool.sqrt_price_x96;
+    let launch_sqrt = reference_sqrt;
     let limit = sqrt_price_limit(
         launch_sqrt,
         candidate.direction.target_is_currency0,
@@ -111,12 +81,15 @@ pub fn analyze(
     let capacity = simulate_exact_input(
         &candidate.pool,
         candidate.direction.zero_for_one,
-        config.min_liquidity_native,
+        config.liquidity_probe_amount(),
         limit,
     )
-    .context("usable liquidity below MIN_LIQUIDITY_NATIVE within hard price limit")?;
+    .context("usable liquidity is below the adaptive BUY_AMOUNT depth probe")?;
     if capacity.ticks_crossed > config.max_ticks_crossed {
         bail!("usable liquidity crosses too many initialized ticks");
+    }
+    if !locked_quote.is_zero() && locked_quote < config.liquidity_probe_amount() {
+        bail!("verified locked quote reserve is below the adaptive depth probe");
     }
 
     let (simulation, main_amount_in, probe_amount_in, probe_quote_returned) = if config
@@ -133,6 +106,7 @@ pub fn analyze(
             probe,
             main,
             limit,
+            output_fee_bps,
         )?;
         let required_return =
             probe * U256::from(config.min_probe_return_bps) / U256::from(10_000_u32);
@@ -145,12 +119,16 @@ pub fn analyze(
         (result.main, main, probe, result.probe_quote_returned)
     } else {
         (
-            simulate_exact_input(
-                &candidate.pool,
-                candidate.direction.zero_for_one,
-                config.buy_amount,
-                limit,
-            )?,
+            {
+                let mut simulation = simulate_exact_input(
+                    &candidate.pool,
+                    candidate.direction.zero_for_one,
+                    config.buy_amount,
+                    limit,
+                )?;
+                apply_output_fee(&mut simulation, output_fee_bps)?;
+                simulation
+            },
             config.buy_amount,
             U256::ZERO,
             U256::ZERO,
@@ -204,28 +182,6 @@ pub fn analyze(
         max_spend: config.buy_amount,
         average_price_premium_bps,
         final_price_impact_bps,
+        expected_hook_codehash,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_minimal_proxy() {
-        let code = hex::decode(
-            "363d3d373d3d3d363d7311111111111111111111111111111111111111115af43d82803e903d91602b57fd5bf3",
-        )
-        .unwrap();
-        let assessment = TokenAssessment::from_bytecode(&code, &HashSet::new());
-        assert!(assessment.proxy_or_delegatecall);
-    }
-
-    #[test]
-    fn codehash_allowlist_works() {
-        let code = [0x60, 0x00, 0x56];
-        let hash = keccak256(code);
-        let assessment = TokenAssessment::from_bytecode(&code, &HashSet::from([hash]));
-        assert!(assessment.allowlisted);
-    }
 }

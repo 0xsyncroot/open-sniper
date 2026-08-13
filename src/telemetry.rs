@@ -17,7 +17,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use alloy_primitives::{Address, B256, U256};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +86,10 @@ pub enum TelemetryEvent {
         zero_for_one: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         positions: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        launch_source: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locked_quote: Option<U256>,
         #[serde(skip_serializing_if = "Option::is_none")]
         signed_tx_hash: Option<B256>,
         expected_hook_codehash: B256,
@@ -418,6 +422,8 @@ mod tests {
             tick_spacing: Some(60),
             zero_for_one: Some(true),
             positions: Some(1),
+            launch_source: Some("pons-v2"),
+            locked_quote: Some(U256::from(500)),
             signed_tx_hash: Some(B256::with_last_byte(4)),
             expected_hook_codehash: B256::ZERO,
             sell_probe_enabled: true,
@@ -439,6 +445,7 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"event\":\"opportunity\""));
         assert!(json.contains("\"signal_to_send_us\":75"));
+        assert!(json.contains("\"launch_source\":\"pons-v2\""));
         assert!(!json.contains("raw_transaction"));
         assert!(!json.contains("private_key"));
     }

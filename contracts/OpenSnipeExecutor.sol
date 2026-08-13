@@ -50,6 +50,7 @@ interface IArbSys {
 contract OpenSnipeExecutor is IUnlockCallback {
     uint160 private constant MAX_SQRT_PRICE_MINUS_ONE =
         1_461_446_703_485_210_103_287_273_052_203_988_822_378_723_970_341;
+    uint160 private constant SWAP_HOOK_MASK = (1 << 7) | (1 << 6) | (1 << 3) | (1 << 2);
 
     error Unauthorized();
     error InvalidDependency();
@@ -267,7 +268,15 @@ contract OpenSnipeExecutor is IUnlockCallback {
                 hookHash := extcodehash(hook)
             }
         }
-        if (hookHash != params.expectedHookCodeHash) revert HookCodeHashMismatch();
+        if (hookHash != params.expectedHookCodeHash) {
+            // Codehash pinning is unnecessary when the PoolKey address has no
+            // swap or swap-return-delta permissions: v4 will never call it for
+            // this trade. Swap-enabled hooks remain fail-closed.
+            if (
+                params.expectedHookCodeHash != bytes32(0) || hook == address(0)
+                    || uint160(hook) & SWAP_HOOK_MASK != 0
+            ) revert HookCodeHashMismatch();
+        }
         if (
             keccak256(params.buyHookData) != params.expectedBuyHookDataHash
                 || keccak256(params.sellHookData) != params.expectedSellHookDataHash

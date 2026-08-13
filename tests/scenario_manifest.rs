@@ -10,9 +10,9 @@ struct Scenario {
 }
 
 #[test]
-fn strict_integration_fixture_covers_required_cases() {
+fn safety_fixture_covers_required_cases() {
     let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/scenarios/strict_cases.json");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/scenarios/safety_cases.json");
     let scenarios: Vec<Scenario> =
         serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
     let names: HashSet<_> = scenarios
@@ -23,10 +23,15 @@ fn strict_integration_fixture_covers_required_cases() {
         "normal_v4_pool",
         "no_liquidity",
         "thin_liquidity",
-        "unknown_hook",
+        "unknown_swap_hook",
         "transfer_tax_token",
         "sell_restricted_token",
         "price_moves_before_execution",
+        "direct_canonical_pool",
+        "malicious_seed_price",
+        "insufficient_locked_quote",
+        "graduation_state_changes",
+        "verified_pons_v2_graduation",
     ] {
         assert!(
             names.contains(required),

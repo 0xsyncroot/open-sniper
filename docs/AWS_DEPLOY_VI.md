@@ -63,7 +63,7 @@ Khuyến nghị:
 3. Binary release + SHA-256 được upload vào private S3 bucket có versioning tại `us-east-2`.
 4. EC2 dùng instance role chỉ có `s3:GetObject` để pull artifact; không đặt AWS access key trên máy.
 
-S3 phù hợp hơn ECR cho V1 vì đây là một binary 5–6 MB, không cần container orchestration. Docker/ECR
+S3 phù hợp hơn ECR cho bản CLI này vì đây là một binary nhỏ, không cần container orchestration. Docker/ECR
 chỉ nên dùng nếu hệ thống vận hành của bạn đã chuẩn hóa container. Không đóng `.env`, private key
 hoặc executor owner secret vào binary/tar/image.
 

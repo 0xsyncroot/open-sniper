@@ -1,6 +1,6 @@
 use std::{collections::HashSet, env, path::PathBuf, str::FromStr, time::Duration};
 
-use alloy_primitives::{Address, B256, U256, utils::parse_ether};
+use alloy_primitives::{Address, U256, utils::parse_ether};
 use anyhow::{Context, Result, bail};
 
 use crate::{ROBINHOOD_MAINNET_CHAIN_ID, hook::HookPolicy};
@@ -38,10 +38,10 @@ pub struct Config {
     pub universal_router: Address,
     pub wrapped_native: Address,
     pub allowed_quotes: HashSet<Address>,
-    pub known_token_codehashes: HashSet<B256>,
     pub hook: HookPolicy,
     pub feed_signers: HashSet<Address>,
-    pub min_liquidity_native: U256,
+    pub liquidity_probe_multiplier_bps: u32,
+    pub max_pool_seed_deviation_bps: u32,
     pub max_ticks_crossed: u32,
     pub feed_reconnect_initial: Duration,
     pub request_timeout: Duration,
@@ -57,7 +57,7 @@ impl Config {
 
         let chain_id = parse_or("CHAIN_ID", ROBINHOOD_MAINNET_CHAIN_ID)?;
         if chain_id != ROBINHOOD_MAINNET_CHAIN_ID {
-            bail!("V1 only supports Robinhood Chain Mainnet (chain ID 4663)");
+            bail!("open-sniper only supports Robinhood Chain Mainnet (chain ID 4663)");
         }
 
         let wrapped_native = address_or("WRAPPED_NATIVE_TOKEN", DEFAULT_WRAPPED_NATIVE)?;
@@ -73,8 +73,8 @@ impl Config {
             chain_id,
             buy_amount: parse_ether(&defaulted("BUY_AMOUNT_ETH", "0.10"))
                 .context("BUY_AMOUNT_ETH must be an ETH decimal amount")?,
-            max_price_premium_bps: bps("MAX_PRICE_PREMIUM_BPS", 3000)?,
-            max_price_impact_bps: bps("MAX_PRICE_IMPACT_BPS", 2000)?,
+            max_price_premium_bps: bps("MAX_PRICE_PREMIUM_BPS", 1000)?,
+            max_price_impact_bps: bps("MAX_PRICE_IMPACT_BPS", 1000)?,
             simulation_tolerance_bps: bps("SIMULATION_TOLERANCE_BPS", 200)?,
             max_gas_limit: parse_or("MAX_GAS_LIMIT", 900_000)?,
             max_block_delay: parse_or("MAX_BLOCK_DELAY", 1)?,
@@ -89,11 +89,10 @@ impl Config {
             universal_router: address_or("V4_UNIVERSAL_ROUTER", DEFAULT_UNIVERSAL_ROUTER)?,
             wrapped_native,
             allowed_quotes,
-            known_token_codehashes: hash_set("KNOWN_TOKEN_CODEHASHES")?,
             hook: HookPolicy::load()?,
             feed_signers: address_set_or("FEED_SIGNERS", DEFAULT_FEED_SIGNER)?,
-            min_liquidity_native: parse_ether(&defaulted("MIN_LIQUIDITY_NATIVE", "1"))
-                .context("MIN_LIQUIDITY_NATIVE must be an ETH decimal amount")?,
+            liquidity_probe_multiplier_bps: parse_or("LIQUIDITY_PROBE_MULTIPLIER_BPS", 20_000)?,
+            max_pool_seed_deviation_bps: bps("MAX_POOL_SEED_DEVIATION_BPS", 200)?,
             max_ticks_crossed: parse_or("MAX_TICKS_CROSSED", 8)?,
             feed_reconnect_initial: Duration::from_millis(parse_or("FEED_RECONNECT_MS", 250)?),
             request_timeout: Duration::from_millis(parse_or("RPC_TIMEOUT_MS", 5000)?),
@@ -112,6 +111,9 @@ impl Config {
         if cfg.sell_probe_bps >= 10_000 || cfg.min_probe_return_bps > 10_000 {
             bail!("sell probe basis-point settings are invalid");
         }
+        if cfg.liquidity_probe_multiplier_bps < 10_000 {
+            bail!("LIQUIDITY_PROBE_MULTIPLIER_BPS must be at least 10000 (1x BUY_AMOUNT_ETH)");
+        }
         if cfg.feed_signers.is_empty() {
             bail!("FEED_SIGNERS must contain at least one L1-verified sequencer signer");
         }
@@ -125,6 +127,11 @@ impl Config {
             bail!("TELEMETRY_MAX_BYTES must be at least 1048576");
         }
         Ok(cfg)
+    }
+
+    #[must_use]
+    pub fn liquidity_probe_amount(&self) -> U256 {
+        self.buy_amount * U256::from(self.liquidity_probe_multiplier_bps) / U256::from(10_000_u32)
     }
 }
 
@@ -213,11 +220,5 @@ fn address_set_or(name: &str, default: &str) -> Result<HashSet<Address>> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| Address::from_str(value).with_context(|| format!("invalid {name}")))
-        .collect()
-}
-
-fn hash_set(name: &str) -> Result<HashSet<B256>> {
-    values(name)
-        .map(|value| B256::from_str(&value).with_context(|| format!("invalid {name}")))
         .collect()
 }

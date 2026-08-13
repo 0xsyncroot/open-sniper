@@ -16,7 +16,8 @@ use open_sniper::{
     detector::{Detector, LaunchCandidate},
     feed::{FeedBlock, FeedOptions, run as run_feed},
     nonce::NonceManager,
-    risk::{RiskDecision, TokenAssessment, analyze},
+    pons::PonsProfile,
+    risk::{RiskDecision, analyze},
     signer::LocalSigner,
     submit::{RpcClient, submit_async, verify_executor},
     telemetry::{
@@ -162,10 +163,10 @@ async fn preload(
     Option<RpcClient>,
     Arc<NonceManager>,
     TransactionTemplate,
-    TokenAssessment,
     u8,
     U256,
     u128,
+    Option<PonsProfile>,
 )> {
     let rpc = RpcClient::new(config.rpc_url.clone(), config.request_timeout)?;
     let sequencer = RpcClient::new(config.sequencer_rpc.clone(), config.request_timeout)?;
@@ -188,18 +189,19 @@ async fn preload(
     if balance < config.buy_amount {
         bail!("wallet balance is below BUY_AMOUNT_ETH before gas");
     }
-    let token = TokenAssessment::from_bytecode(&token_code, &config.known_token_codehashes);
-    if token.bytecode_len == 0 {
+    if token_code.is_empty() {
         bail!("target token is not deployed at startup");
     }
-    if token.proxy_or_delegatecall || !token.allowlisted {
-        bail!(
-            "strict mode refuses target token codehash {}",
-            token.codehash
-        );
-    }
+    let pons_profile = PonsProfile::discover(
+        &rpc,
+        target,
+        config.wrapped_native,
+        config.pool_manager,
+        config.position_manager,
+    )
+    .await?;
     if token_decimals > 38 {
-        bail!("strict mode rejects token decimals above 38");
+        bail!("token decimals above 38 are unsupported");
     }
     let max_fee = config
         .max_fee_per_gas
@@ -231,10 +233,10 @@ async fn preload(
         fallback,
         Arc::new(NonceManager::new(nonce)),
         template,
-        token,
         token_decimals,
         balance,
         gas_price,
+        pons_profile,
     ))
 }
 
@@ -242,7 +244,6 @@ async fn preload(
 struct ChainSnapshot {
     balance: U256,
     gas_price: u128,
-    updated_at: Instant,
 }
 
 fn spawn_background_state(
@@ -256,7 +257,6 @@ fn spawn_background_state(
     let (sender, receiver) = watch::channel(ChainSnapshot {
         balance: initial_balance,
         gas_price: initial_gas_price,
-        updated_at: Instant::now(),
     });
     tokio::spawn(async move {
         loop {
@@ -268,14 +268,7 @@ fn spawn_background_state(
             ) {
                 Ok((balance, gas_price, pending_nonce, _head)) => {
                     nonce.resync(pending_nonce);
-                    if sender
-                        .send(ChainSnapshot {
-                            balance,
-                            gas_price,
-                            updated_at: Instant::now(),
-                        })
-                        .is_err()
-                    {
+                    if sender.send(ChainSnapshot { balance, gas_price }).is_err() {
                         return;
                     }
                 }
@@ -325,10 +318,10 @@ async fn snipe(
         fallback,
         nonce,
         template,
-        token,
         token_decimals,
         initial_balance,
         initial_gas_price,
+        pons_profile,
     ) = preloaded?;
     let background = spawn_background_state(
         rpc.clone(),
@@ -344,6 +337,7 @@ async fn snipe(
         config.pool_manager,
         config.allowed_quotes.iter().copied().collect(),
     );
+    let mut pons = pons_profile.map(|profile| profile.spawn(rpc.clone()));
     let (feed_sender, mut feed_receiver) = mpsc::channel(32);
     let feed_options = FeedOptions {
         url: config.sequencer_feed.clone(),
@@ -376,7 +370,16 @@ async fn snipe(
         }
         for transaction in &block.transactions {
             let detection_start = Instant::now();
-            let candidate = match detector.inspect(transaction) {
+            let inspected = if let Some(pons) = &mut pons {
+                match pons.inspect(transaction) {
+                    Ok(Some(candidate)) => Ok(Some(candidate)),
+                    Ok(None) => detector.inspect(transaction),
+                    Err(error) => Err(error),
+                }
+            } else {
+                detector.inspect(transaction)
+            };
+            let candidate = match inspected {
                 Ok(Some(candidate)) => candidate,
                 Ok(None) => continue,
                 Err(error) => {
@@ -401,7 +404,7 @@ async fn snipe(
             };
             let detected_at = Instant::now();
             let risk_start = Instant::now();
-            let decision = match analyze(config, &candidate, &token) {
+            let decision = match analyze(config, &candidate) {
                 Ok(decision) => decision,
                 Err(error) => {
                     let decision_at = Instant::now();
@@ -431,30 +434,6 @@ async fn snipe(
             };
             let decision_at = Instant::now();
             let snapshot = background.borrow().clone();
-            if snapshot.updated_at.elapsed() > Duration::from_secs(3) {
-                let reason = "background RPC state is stale";
-                telemetry.try_record(opportunity_event(
-                    OpportunityStatus::Rejected,
-                    target,
-                    block.sequence,
-                    transaction.hash,
-                    config,
-                    Some(&candidate),
-                    Some(&decision),
-                    None,
-                    Some(reason.into()),
-                    stage_timings(
-                        &block,
-                        detection_start,
-                        detected_at,
-                        Some((risk_start, decision_at)),
-                        None,
-                        None,
-                    ),
-                ));
-                println!("REJECTED: background RPC state is stale");
-                return Ok(());
-            }
             let max_fee = config
                 .max_fee_per_gas
                 .unwrap_or(snapshot.gas_price.saturating_mul(2));
@@ -485,6 +464,15 @@ async fn snipe(
             }
             let reserved_nonce = nonce.reserve();
             let max_block = block.sequence.saturating_add(config.max_block_delay);
+            let (buy_hook_data, sell_hook_data) = match &candidate.source {
+                open_sniper::detector::LaunchSource::Verified { .. } => (Vec::new(), Vec::new()),
+                open_sniper::detector::LaunchSource::DirectV4
+                    if decision.expected_hook_codehash != B256::ZERO =>
+                {
+                    (config.hook.buy_data.clone(), config.hook.sell_data.clone())
+                }
+                open_sniper::detector::LaunchSource::DirectV4 => (Vec::new(), Vec::new()),
+            };
             let call = SnipeCall {
                 pool_key: candidate.pool.key.clone(),
                 zero_for_one: candidate.direction.zero_for_one,
@@ -494,14 +482,14 @@ async fn snipe(
                 max_block_number: max_block,
                 max_spend: decision.max_spend,
                 expected_pool_id: candidate.pool.key.id(),
-                expected_hook_codehash: config.hook.expected_codehash,
-                expected_buy_hook_data_hash: config.hook.buy_data_hash(),
-                expected_sell_hook_data_hash: config.hook.sell_data_hash(),
+                expected_hook_codehash: decision.expected_hook_codehash,
+                expected_buy_hook_data_hash: keccak256(&buy_hook_data),
+                expected_sell_hook_data_hash: keccak256(&sell_hook_data),
                 enable_sell_probe: config.enable_sell_probe,
                 sell_probe_bps: config.sell_probe_bps,
                 min_probe_return_bps: config.min_probe_return_bps,
-                buy_hook_data: config.hook.buy_data.clone(),
-                sell_hook_data: config.hook.sell_data.clone(),
+                buy_hook_data,
+                sell_hook_data,
             };
             let encode_start = Instant::now();
             let mut current_template = template.clone();
@@ -676,7 +664,7 @@ async fn snipe(
 async fn run_replay(config: &Config, signer: &LocalSigner, fixture: PathBuf) -> Result<()> {
     let blocks = open_sniper::feed::replay(&fixture, config.chain_id, &config.feed_signers)?;
     println!("Replay: {} blocks (broadcast disabled)", blocks.len());
-    // Replay uses the same strict startup and hot path; `--dry-run` behavior is forced.
+    // Replay uses the same startup and hot path; `--dry-run` behavior is forced.
     let _ = signer;
     let mut detector = Detector::for_replay(
         config.position_manager,
@@ -710,15 +698,30 @@ fn print_dry_run_decision(
     decision: &open_sniper::risk::RiskDecision,
 ) {
     println!("\nPool: {}", candidate.pool.key.id());
+    match &candidate.source {
+        open_sniper::detector::LaunchSource::Verified {
+            name, locked_quote, ..
+        } => println!("Graduation: VERIFIED ({name}, locked quote {locked_quote})"),
+        open_sniper::detector::LaunchSource::DirectV4 => {
+            println!("Launch: direct V4")
+        }
+    }
     println!("Liquidity: PASS (active {})", candidate.pool.liquidity);
     if candidate.pool.key.hooks == Address::ZERO {
         println!("Hook: PASS (zero address, empty hookData)");
     } else {
+        let (buy_len, sell_len) = match &candidate.source {
+            open_sniper::detector::LaunchSource::Verified { .. } => (0, 0),
+            open_sniper::detector::LaunchSource::DirectV4
+                if decision.expected_hook_codehash != B256::ZERO =>
+            {
+                (config.hook.buy_data.len(), config.hook.sell_data.len())
+            }
+            open_sniper::detector::LaunchSource::DirectV4 => (0, 0),
+        };
         println!(
             "Hook: PASS ({}; buy/sell hookData {}/{})",
-            candidate.pool.key.hooks,
-            config.hook.buy_data.len(),
-            config.hook.sell_data.len()
+            candidate.pool.key.hooks, buy_len, sell_len
         );
     }
     println!(
@@ -789,8 +792,20 @@ fn opportunity_event(
         tick_spacing: candidate.map(|candidate| candidate.pool.key.tick_spacing),
         zero_for_one: candidate.map(|candidate| candidate.direction.zero_for_one),
         positions: candidate.map(|candidate| candidate.positions),
+        launch_source: candidate.map(|candidate| match &candidate.source {
+            open_sniper::detector::LaunchSource::Verified { name, .. } => *name,
+            open_sniper::detector::LaunchSource::DirectV4 => "direct-v4",
+        }),
+        locked_quote: candidate.and_then(|candidate| match &candidate.source {
+            open_sniper::detector::LaunchSource::Verified { locked_quote, .. } => {
+                Some(*locked_quote)
+            }
+            open_sniper::detector::LaunchSource::DirectV4 => None,
+        }),
         signed_tx_hash,
-        expected_hook_codehash: config.hook.expected_codehash,
+        expected_hook_codehash: decision.map_or(config.hook.expected_codehash, |decision| {
+            decision.expected_hook_codehash
+        }),
         sell_probe_enabled: config.enable_sell_probe,
         amount_in: config.buy_amount,
         predicted_amount_out: decision.map(|decision| decision.simulation.amount_out),

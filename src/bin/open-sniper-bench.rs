@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     env,
     hint::black_box,
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -10,19 +11,21 @@ use anyhow::{Context, Result, bail};
 use open_sniper::{
     config::{Config, DEFAULT_FEED_URL, DEFAULT_RPC_URL, DEFAULT_SEQUENCER_RPC},
     decoder::decode_transaction,
-    detector::Detector,
+    detector::{Detector, LaunchCandidate, LaunchSource},
     feed::replay_text,
     hook::{HookPolicy, decode_hook_data},
-    risk::{TokenAssessment, analyze},
+    risk::analyze,
     signer::LocalSigner,
     telemetry::{LifecycleState, Telemetry, TelemetryEvent},
     tx::{SnipeCall, TransactionTemplate},
     v4::{
         math::{
-            absolute_min_amount_out, average_price_premium_bps, price_impact_bps,
-            simulation_min_amount_out, sqrt_price_limit,
+            absolute_min_amount_out, average_price_premium_bps, get_sqrt_price_at_tick,
+            liquidity_for_amounts, price_impact_bps, simulation_min_amount_out,
+            sqrt_price_from_amounts, sqrt_price_limit,
         },
         simulator::simulate_exact_input,
+        state::{PoolKey, PoolState},
     },
 };
 
@@ -125,6 +128,21 @@ fn run() -> Result<()> {
         Address::with_last_byte(9),
         vec![Address::ZERO],
     );
+    let mut wrapped_transaction = transaction.clone();
+    wrapped_transaction.to = Some(Address::with_last_byte(0x44));
+    wrapped_transaction.data = Vec::with_capacity(32 + transaction.data.len());
+    wrapped_transaction.data.extend_from_slice(&[0_u8; 12]);
+    wrapped_transaction
+        .data
+        .extend_from_slice(position_manager.as_slice());
+    wrapped_transaction
+        .data
+        .extend_from_slice(&transaction.data);
+    let mut wrapped_detector = Detector::for_replay(
+        position_manager,
+        Address::with_last_byte(9),
+        vec![Address::ZERO],
+    );
     let candidate = detector
         .inspect(&transaction)?
         .context("benchmark fixture contains no launch")?;
@@ -167,11 +185,17 @@ fn run() -> Result<()> {
         buy_hook_data: vec![],
         sell_hook_data: vec![],
     };
-    let token_code = [0x60, 0x00, 0x56];
-    let token_hash = alloy_primitives::keccak256(token_code);
-    let token = TokenAssessment::from_bytecode(&token_code, &HashSet::from([token_hash]));
-    let config_without_probe = benchmark_config(false, token_hash);
-    let config_with_probe = benchmark_config(true, token_hash);
+    let config_without_probe = benchmark_config(false);
+    let config_with_probe = benchmark_config(true);
+    let mut non_swap_hook_candidate = candidate.clone();
+    non_swap_hook_candidate.pool.key.hooks = Address::with_last_byte(1);
+    let mut unknown_swap_hook_candidate = candidate.clone();
+    unknown_swap_hook_candidate.pool.key.hooks = Address::with_last_byte(0x80);
+    let mut thin_candidate = candidate.clone();
+    thin_candidate.pool.liquidity = 1;
+    let verified_candidate = pons_candidate_fixture()?;
+    let mut pons_config = benchmark_config(true);
+    pons_config.buy_amount = U256::from(100_000_000_000_000_000_u128);
     let yard_fixture = include_str!("../../fixtures/feed/yard_native_pool_launch.json");
     let yard_position_manager = "0x58daec3116aae6d93017baaea7749052e8a04fa7".parse::<Address>()?;
     let mut yard_detector = Detector::for_replay(
@@ -227,6 +251,17 @@ fn run() -> Result<()> {
         }),
     );
     print_stats(
+        "wrapped PM detection",
+        measure(|| {
+            black_box(
+                wrapped_detector
+                    .inspect(black_box(&wrapped_transaction))
+                    .unwrap()
+                    .unwrap(),
+            );
+        }),
+    );
+    print_stats(
         "YARD replay+reject",
         measure(|| {
             let blocks = replay_text(black_box(yard_fixture), 4663, black_box(&signers)).unwrap();
@@ -239,6 +274,12 @@ fn run() -> Result<()> {
     );
 
     println!("\n[B] Simulation and safety decision");
+    print_stats(
+        "Pons reconstruct math",
+        measure(|| {
+            black_box(pons_candidate_fixture().unwrap());
+        }),
+    );
     print_stats(
         "V4 exact-input math",
         measure(|| {
@@ -256,13 +297,39 @@ fn run() -> Result<()> {
     print_stats(
         "risk, no sell probe",
         measure(|| {
-            black_box(analyze(&config_without_probe, black_box(&candidate), &token).unwrap());
+            black_box(analyze(&config_without_probe, black_box(&candidate)).unwrap());
         }),
     );
     print_stats(
         "risk, sell probe",
         measure(|| {
-            black_box(analyze(&config_with_probe, black_box(&candidate), &token).unwrap());
+            black_box(analyze(&config_with_probe, black_box(&candidate)).unwrap());
+        }),
+    );
+    print_stats(
+        "Pons risk+fee",
+        measure(|| {
+            black_box(analyze(&pons_config, black_box(&verified_candidate)).unwrap());
+        }),
+    );
+    print_stats(
+        "non-swap hook accept",
+        measure(|| {
+            black_box(analyze(&config_with_probe, black_box(&non_swap_hook_candidate)).unwrap());
+        }),
+    );
+    print_stats(
+        "swap hook reject",
+        measure(|| {
+            black_box(
+                analyze(&config_with_probe, black_box(&unknown_swap_hook_candidate)).unwrap_err(),
+            );
+        }),
+    );
+    print_stats(
+        "thin liquidity reject",
+        measure(|| {
+            black_box(analyze(&config_with_probe, black_box(&thin_candidate)).unwrap_err());
         }),
     );
 
@@ -369,7 +436,7 @@ fn run() -> Result<()> {
     print_stats(
         "full risk+sign, no probe",
         measure(|| {
-            let decision = analyze(&config_without_probe, &candidate, &token).unwrap();
+            let decision = analyze(&config_without_probe, &candidate).unwrap();
             let mut patched = call.clone();
             patched.min_amount_out = decision.min_amount_out;
             patched.sqrt_price_limit_x96 = decision.sqrt_price_limit_x96;
@@ -379,11 +446,46 @@ fn run() -> Result<()> {
     print_stats(
         "full risk+sign, probe",
         measure(|| {
-            let decision = analyze(&config_with_probe, &candidate, &token).unwrap();
+            let decision = analyze(&config_with_probe, &candidate).unwrap();
             let mut patched = call.clone();
             patched.min_amount_out = decision.min_amount_out;
             patched.sqrt_price_limit_x96 = decision.sqrt_price_limit_x96;
             patched.enable_sell_probe = true;
+            black_box(template.sign_snipe(&signer, 7, &patched).unwrap());
+        }),
+    );
+    print_stats(
+        "Pons risk+sign",
+        measure(|| {
+            let decision = analyze(&pons_config, &verified_candidate).unwrap();
+            let mut patched = call.clone();
+            patched.min_amount_out = decision.min_amount_out;
+            patched.sqrt_price_limit_x96 = decision.sqrt_price_limit_x96;
+            patched.enable_sell_probe = true;
+            patched.pool_key = verified_candidate.pool.key.clone();
+            patched.zero_for_one = verified_candidate.direction.zero_for_one;
+            patched.amount_in = pons_config.buy_amount;
+            patched.max_spend = pons_config.buy_amount;
+            patched.expected_pool_id = verified_candidate.pool.key.id();
+            patched.expected_hook_codehash = decision.expected_hook_codehash;
+            black_box(template.sign_snipe(&signer, 7, &patched).unwrap());
+        }),
+    );
+    print_stats(
+        "Pons rebuild+risk+sign",
+        measure(|| {
+            let launch = pons_candidate_fixture().unwrap();
+            let decision = analyze(&pons_config, &launch).unwrap();
+            let mut patched = call.clone();
+            patched.pool_key = launch.pool.key.clone();
+            patched.zero_for_one = launch.direction.zero_for_one;
+            patched.amount_in = pons_config.buy_amount;
+            patched.max_spend = pons_config.buy_amount;
+            patched.expected_pool_id = launch.pool.key.id();
+            patched.min_amount_out = decision.min_amount_out;
+            patched.sqrt_price_limit_x96 = decision.sqrt_price_limit_x96;
+            patched.enable_sell_probe = true;
+            patched.expected_hook_codehash = decision.expected_hook_codehash;
             black_box(template.sign_snipe(&signer, 7, &patched).unwrap());
         }),
     );
@@ -460,7 +562,52 @@ fn abi_word_usize(data: &[u8], offset: usize) -> Result<usize> {
     Ok(usize::try_from(u64::from_be_bytes(word[24..].try_into()?))?)
 }
 
-fn benchmark_config(enable_sell_probe: bool, token_hash: B256) -> Config {
+fn pons_candidate_fixture() -> Result<LaunchCandidate> {
+    let target = Address::from_str("0xc8af2cc77bae2274ff7f8949e01e6c58f7a9c00d")?;
+    let hook = Address::from_str("0xE5e702641Ea86F4ae6cC3cDaeD2B886f976Be044")?;
+    let swept_quote = U256::from(4_200_000_000_000_000_083_u128);
+    let swept_tokens = U256::from_str_radix("ec565a76cddb7f1db6db6d", 16)?;
+    let virtual_quote = swept_quote + U256::from(1_680_000_000_000_000_000_u128);
+    let pool_tokens = swept_tokens * swept_quote / virtual_quote;
+    let sqrt_price_x96 = sqrt_price_from_amounts(swept_quote, pool_tokens)?;
+    let reference_sqrt_price_x96 = sqrt_price_from_amounts(virtual_quote, swept_tokens)?;
+    let key = PoolKey {
+        currency0: Address::ZERO,
+        currency1: target,
+        fee: 0,
+        tick_spacing: 200,
+        hooks: hook,
+    };
+    let tick_lower = -887_200;
+    let tick_upper = 887_200;
+    let liquidity = liquidity_for_amounts(
+        sqrt_price_x96,
+        get_sqrt_price_at_tick(tick_lower)?,
+        get_sqrt_price_at_tick(tick_upper)?,
+        swept_quote,
+        pool_tokens,
+    )?;
+    let mut pool = PoolState::initialized(key, sqrt_price_x96)?;
+    pool.add_position(tick_lower, tick_upper, liquidity)?;
+    let direction = pool.key.buy_direction(target, &[Address::ZERO])?;
+    Ok(LaunchCandidate {
+        launch_tx_hash: B256::with_last_byte(20),
+        pool,
+        direction,
+        positions: 1,
+        source: LaunchSource::Verified {
+            name: "pons-v2",
+            reference_sqrt_price_x96,
+            locked_quote: swept_quote,
+            hook_codehash: B256::from_str(
+                "0xc21b1e6c1b45403e81a581f22ed6d9c747997af1cfdac1b1dc9f4b1d346a10db",
+            )?,
+            hook_output_fee_bps: 100,
+        },
+    })
+}
+
+fn benchmark_config(enable_sell_probe: bool) -> Config {
     Config {
         rpc_url: DEFAULT_RPC_URL.into(),
         sequencer_feed: DEFAULT_FEED_URL.into(),
@@ -468,8 +615,8 @@ fn benchmark_config(enable_sell_probe: bool, token_hash: B256) -> Config {
         fallback_submit_rpc: None,
         chain_id: 4663,
         buy_amount: U256::from(1_000_000_000_000_u64),
-        max_price_premium_bps: 3_000,
-        max_price_impact_bps: 2_000,
+        max_price_premium_bps: 1_000,
+        max_price_impact_bps: 1_000,
         simulation_tolerance_bps: 200,
         max_gas_limit: 900_000,
         max_block_delay: 1,
@@ -484,7 +631,6 @@ fn benchmark_config(enable_sell_probe: bool, token_hash: B256) -> Config {
         universal_router: Address::with_last_byte(17),
         wrapped_native: Address::with_last_byte(18),
         allowed_quotes: HashSet::from([Address::ZERO]),
-        known_token_codehashes: HashSet::from([token_hash]),
         hook: HookPolicy {
             address: None,
             expected_codehash: B256::ZERO,
@@ -492,7 +638,8 @@ fn benchmark_config(enable_sell_probe: bool, token_hash: B256) -> Config {
             sell_data: vec![],
         },
         feed_signers: HashSet::from([Address::with_last_byte(19)]),
-        min_liquidity_native: U256::from(1_000_000_u64),
+        liquidity_probe_multiplier_bps: 20_000,
+        max_pool_seed_deviation_bps: 200,
         max_ticks_crossed: 8,
         feed_reconnect_initial: Duration::from_millis(250),
         request_timeout: Duration::from_secs(5),

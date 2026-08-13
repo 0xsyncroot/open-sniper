@@ -18,6 +18,22 @@ pub struct LaunchCandidate {
     pub pool: PoolState,
     pub direction: BuyDirection,
     pub positions: usize,
+    pub source: LaunchSource,
+}
+
+#[derive(Clone, Debug)]
+// Keep verified launch metadata inline: boxing would add a heap allocation to
+// the one-shot detection hot path merely to shrink the unused direct variant.
+#[allow(clippy::large_enum_variant)]
+pub enum LaunchSource {
+    DirectV4,
+    Verified {
+        name: &'static str,
+        reference_sqrt_price_x96: U256,
+        locked_quote: U256,
+        hook_codehash: B256,
+        hook_output_fee_bps: u16,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -65,9 +81,6 @@ impl Detector {
         let Some(to) = tx.to else {
             return Ok(None);
         };
-        if to != self.position_manager && to != self.pool_manager {
-            return Ok(None);
-        }
         if let Some(target) = self.target
             && !contains_abi_address(&tx.data, target)
         {
@@ -76,7 +89,21 @@ impl Detector {
         if to == self.pool_manager {
             return self.inspect_pool_manager(tx);
         }
-        self.inspect_position_manager(tx)
+        if to == self.position_manager {
+            return self.inspect_position_manager(tx);
+        }
+        // Smart accounts and generic execute(...) wrappers carry the actual
+        // PositionManager destination and calldata inside their outer ABI.
+        // Recover those calls locally; launchers that construct calls only
+        // inside contract bytecode still need a dedicated adapter.
+        if !contains_abi_address(&tx.data, self.position_manager) {
+            return Ok(None);
+        }
+        let calls = self.embedded_position_calls(&tx.data);
+        if calls.is_empty() {
+            return Ok(None);
+        }
+        self.inspect_position_calls(tx, calls)
     }
 
     fn inspect_pool_manager(&mut self, tx: &DecodedTx) -> Result<Option<LaunchCandidate>> {
@@ -103,6 +130,27 @@ impl Detector {
         } else {
             bail!("unrecognized PositionManager operation");
         };
+        self.inspect_position_calls(tx, calls)
+    }
+
+    fn embedded_position_calls<'a>(&self, data: &'a [u8]) -> Vec<&'a [u8]> {
+        let initialize = selector("initializePool((address,address,uint24,int24,address),uint160)");
+        let modify = selector("modifyLiquidities(bytes,uint256)");
+        let mut calls = Vec::with_capacity(2);
+        for offset in 0..data.len().saturating_sub(3) {
+            let call = &data[offset..];
+            if call.starts_with(&initialize) || call.starts_with(&modify) {
+                calls.push(call);
+            }
+        }
+        calls
+    }
+
+    fn inspect_position_calls(
+        &mut self,
+        tx: &DecodedTx,
+        calls: Vec<&[u8]>,
+    ) -> Result<Option<LaunchCandidate>> {
         let mut pool = None;
         let mut pending_mints = Vec::new();
         let mut settlement_pairs = Vec::new();
@@ -199,6 +247,7 @@ impl Detector {
             pool,
             direction,
             positions: pending_mints.len(),
+            source: LaunchSource::DirectV4,
         }))
     }
 }
@@ -435,6 +484,14 @@ mod tests {
         data
     }
 
+    fn position_initialize(key: &PoolKey, sqrt_price_x96: U256) -> Vec<u8> {
+        let mut data =
+            selector("initializePool((address,address,uint24,int24,address),uint160)").to_vec();
+        push_pool_key(&mut data, key);
+        super::super::v4::state::push_u256(&mut data, sqrt_price_x96);
+        data
+    }
+
     fn direct_modify_liquidities(key: &PoolKey) -> Vec<u8> {
         let mut mint = Vec::new();
         push_pool_key(&mut mint, key);
@@ -552,5 +609,39 @@ mod tests {
         assert_eq!(candidate.positions, 1);
         assert!(candidate.direction.zero_for_one);
         assert!(detector.initialized.is_empty());
+    }
+
+    #[test]
+    fn decodes_position_manager_calls_inside_execute_wrapper() {
+        let target = Address::with_last_byte(1);
+        let position_manager = Address::with_last_byte(0x10);
+        let pool_manager = Address::with_last_byte(0x20);
+        let key = PoolKey {
+            currency0: Address::ZERO,
+            currency1: target,
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        };
+        let inner_calls = [
+            position_initialize(&key, U256::from(1_u128) << 96),
+            direct_modify_liquidities(&key),
+        ];
+        let mut multicall = selector("multicall(bytes[])").to_vec();
+        super::super::v4::state::push_u256(&mut multicall, U256::from(32));
+        multicall.extend_from_slice(&encode_bytes_array(&inner_calls));
+
+        let mut outer = selector("execute(address,bytes)").to_vec();
+        super::super::v4::state::push_address(&mut outer, position_manager);
+        super::super::v4::state::push_u256(&mut outer, U256::from(64));
+        outer.extend_from_slice(&encode_bytes(&multicall));
+
+        let mut detector =
+            Detector::new(target, position_manager, pool_manager, vec![Address::ZERO]);
+        assert_eq!(detector.embedded_position_calls(&outer).len(), 2);
+        let transaction = decoded(Address::with_last_byte(0x30), outer, 3);
+        let candidate = detector.inspect(&transaction).unwrap().unwrap();
+        assert_eq!(candidate.pool.key, key);
+        assert_eq!(candidate.positions, 1);
     }
 }
