@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, str::FromStr};
 
 use alloy_primitives::U256;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
@@ -167,6 +167,59 @@ pub fn sqrt_price_limit(
     let min = U256::from(MIN_SQRT_PRICE + 1);
     let max = U256::from_str(MAX_SQRT_PRICE_DECIMAL)? - U256::from(1);
     Ok(value.max(min).min(max))
+}
+
+pub fn sqrt_price_from_amounts(amount0: U256, amount1: U256) -> Result<U256> {
+    if amount0.is_zero() || amount1.is_zero() {
+        bail!("pool seed amounts must be non-zero");
+    }
+    let ratio_x192: BigUint =
+        u256_to_big(amount1) * (BigUint::one() << 192_u32) / u256_to_big(amount0);
+    big_to_u256(&ratio_x192.sqrt())
+}
+
+pub fn liquidity_for_amounts(
+    sqrt_price_x96: U256,
+    sqrt_lower_x96: U256,
+    sqrt_upper_x96: U256,
+    amount0: U256,
+    amount1: U256,
+) -> Result<u128> {
+    let (lower, upper) = ordered(sqrt_lower_x96, sqrt_upper_x96);
+    if lower.is_zero() || lower == upper {
+        bail!("invalid liquidity price range");
+    }
+    let current = sqrt_price_x96.max(lower).min(upper);
+    let q96: BigUint = BigUint::one() << 96_u32;
+    let lower_big = u256_to_big(lower);
+    let upper_big = u256_to_big(upper);
+    let current_big = u256_to_big(current);
+    let liquidity = if current == lower {
+        u256_to_big(amount0) * &lower_big * &upper_big / (&q96 * (&upper_big - &lower_big))
+    } else if current == upper {
+        u256_to_big(amount1) * &q96 / (&upper_big - &lower_big)
+    } else {
+        let liquidity0: BigUint =
+            u256_to_big(amount0) * &current_big * &upper_big / (&q96 * (&upper_big - &current_big));
+        let liquidity1 = u256_to_big(amount1) * &q96 / (&current_big - &lower_big);
+        liquidity0.min(liquidity1)
+    };
+    let value = big_to_u256(&liquidity)?;
+    u128::try_from(value).context("position liquidity exceeds uint128")
+}
+
+pub fn sqrt_price_deviation_bps(actual: U256, reference: U256) -> Result<u32> {
+    if actual.is_zero() || reference.is_zero() {
+        bail!("price deviation has a zero price");
+    }
+    let actual_sq = u256_to_big(actual).pow(2);
+    let reference_sq = u256_to_big(reference).pow(2);
+    let (high, low) = if actual_sq >= reference_sq {
+        (actual_sq, reference_sq)
+    } else {
+        (reference_sq, actual_sq)
+    };
+    big_to_u32((high - &low) * BigUint::from(10_000_u32) / low)
 }
 
 pub fn simulation_min_amount_out(simulated: U256, tolerance_bps: u32) -> Result<U256> {

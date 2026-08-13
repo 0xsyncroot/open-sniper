@@ -11,6 +11,7 @@ import {
 
 interface Vm {
     function deal(address account, uint256 newBalance) external;
+    function etch(address target, bytes calldata code) external;
 }
 
 contract MockToken is IERC20Minimal {
@@ -183,6 +184,29 @@ contract OpenSnipeExecutorTest {
     function testHookCodeHashMismatchReverts() public {
         OpenSnipeExecutor.SnipeParams memory params = _params(false);
         params.expectedHookCodeHash = bytes32(uint256(1));
+        bool reverted;
+        try executor.snipe{ value: params.maxSpend }(params) { }
+        catch {
+            reverted = true;
+        }
+        assert(reverted);
+    }
+
+    function testUnpinnedNonSwapHookIsAllowed() public {
+        address nonSwapHook = address(0x10001);
+        vm.etch(nonSwapHook, hex"00");
+        OpenSnipeExecutor.SnipeParams memory params = _params(false);
+        params.poolKey.hooks = nonSwapHook;
+        params.expectedPoolId = keccak256(abi.encode(params.poolKey));
+        executor.snipe{ value: params.maxSpend }(params);
+    }
+
+    function testUnpinnedSwapHookReverts() public {
+        address swapHook = address(0x10040);
+        vm.etch(swapHook, hex"00");
+        OpenSnipeExecutor.SnipeParams memory params = _params(false);
+        params.poolKey.hooks = swapHook;
+        params.expectedPoolId = keccak256(abi.encode(params.poolKey));
         bool reverted;
         try executor.snipe{ value: params.maxSpend }(params) { }
         catch {

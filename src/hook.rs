@@ -44,37 +44,39 @@ impl HookPolicy {
 
     pub fn validate_candidate(&self, hook: Address, fee: u32) -> Result<()> {
         if hook == Address::ZERO {
-            if self.address.is_some()
-                || self.expected_codehash != B256::ZERO
-                || !self.buy_data.is_empty()
-                || !self.sell_data.is_empty()
-            {
-                bail!("configured hook does not match the zero-hook launch pool");
-            }
+            return Ok(());
+        }
+        if fee & 0x80_0000 != 0 {
+            bail!("dynamic-fee hook requires a specialized local simulator");
+        }
+        let flags = hook_flags(hook);
+        if flags & BEFORE_SWAP_RETURNS_DELTA_FLAG != 0 || flags & AFTER_SWAP_RETURNS_DELTA_FLAG != 0
+        {
+            bail!("hook return-delta permissions require a specialized local simulator");
+        }
+        if flags & (BEFORE_SWAP_FLAG | AFTER_SWAP_FLAG) == 0 {
+            // A non-swap hook cannot observe or alter our swap. Its codehash and
+            // liquidity hookData are irrelevant to execution safety.
             return Ok(());
         }
         if self.expected_codehash == B256::ZERO {
-            bail!("nonzero hook has no preconfigured codehash policy");
+            bail!("swap-enabled hook has no preconfigured codehash/data policy");
         }
         if let Some(expected_address) = self.address
             && expected_address != hook
         {
             bail!("launch hook address differs from configured HOOK_ADDRESS");
         }
-        if fee & 0x80_0000 != 0 {
-            bail!("dynamic-fee hook requires a specialized local simulator");
-        }
-        let flags = u16::from_be_bytes([hook.as_slice()[18], hook.as_slice()[19]]) & ALL_HOOK_MASK;
-        if flags & BEFORE_SWAP_RETURNS_DELTA_FLAG != 0 || flags & AFTER_SWAP_RETURNS_DELTA_FLAG != 0
-        {
-            bail!("hook return-delta permissions require a specialized local simulator");
-        }
-        if flags & (BEFORE_SWAP_FLAG | AFTER_SWAP_FLAG) == 0 {
-            // hookData is harmless for swap accounting when no swap callback is enabled,
-            // but requiring an explicit policy/codehash still avoids accidental pool selection.
-            return Ok(());
-        }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn executor_codehash(&self, hook: Address) -> B256 {
+        if hook == Address::ZERO || hook_flags(hook) & (BEFORE_SWAP_FLAG | AFTER_SWAP_FLAG) == 0 {
+            B256::ZERO
+        } else {
+            self.expected_codehash
+        }
     }
 
     #[must_use]
@@ -86,6 +88,10 @@ impl HookPolicy {
     pub fn sell_data_hash(&self) -> B256 {
         keccak256(&self.sell_data)
     }
+}
+
+fn hook_flags(hook: Address) -> u16 {
+    u16::from_be_bytes([hook.as_slice()[18], hook.as_slice()[19]]) & ALL_HOOK_MASK
 }
 
 pub fn decode_hook_data(value: &str) -> Result<Vec<u8>> {
@@ -125,14 +131,29 @@ mod tests {
     }
 
     #[test]
-    fn configured_nonzero_policy_cannot_match_zero_hook() {
+    fn unrelated_hook_config_does_not_block_zero_hook() {
         let policy = HookPolicy {
             address: None,
             expected_codehash: B256::with_last_byte(1),
             buy_data: vec![],
             sell_data: vec![],
         };
-        assert!(policy.validate_candidate(Address::ZERO, 3_000).is_err());
+        assert!(policy.validate_candidate(Address::ZERO, 3_000).is_ok());
+    }
+
+    #[test]
+    fn non_swap_hook_needs_no_manual_policy() {
+        let policy = HookPolicy {
+            address: None,
+            expected_codehash: B256::ZERO,
+            buy_data: vec![],
+            sell_data: vec![],
+        };
+        assert!(
+            policy
+                .validate_candidate(Address::with_last_byte(0x01), 3_000)
+                .is_ok()
+        );
     }
 
     #[test]

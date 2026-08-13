@@ -1,239 +1,146 @@
-# Open Sniper — Robinhood Chain Uniswap V4
+# Open Sniper
 
-Tài liệu tiếng Việt: [docs/HUONG_DAN_VI.md](docs/HUONG_DAN_VI.md)
-
-Triển khai AWS: [docs/AWS_DEPLOY_VI.md](docs/AWS_DEPLOY_VI.md)
-
-A focused Rust CLI for one strict path: react to a newly sequenced, standard Uniswap V4
-PositionManager launch and submit one guarded native/WETH exact-input buy directly to Robinhood
-Chain's sequencer.
+Low-latency Rust CLI for one exact-input Uniswap V4 launch buy on Robinhood Chain Mainnet.
 
 ```bash
 ./target/release/open-sniper 0xTOKEN_ADDRESS
 ```
 
-The operating rule is **fast when known, reject when unknown**. V1 accepts a standard atomic
-`PositionManager.multicall(initializePool, modifyLiquidities)` and the common split flow where a
-direct `PoolManager.initialize`/`PositionManager.initializePool` is observed before a later direct
-`PositionManager.modifyLiquidities`. Split calls are joined by exact PoolId in memory. Liquidity
-actions must be explicit `MINT_POSITION` plus `SETTLE_PAIR` (and optional validated `SWEEP`
-refunds), the quote must be native/WETH, and target runtime bytecode must be allowlisted. Zero
-hooks work directly. A nonzero hook additionally requires a preloaded codehash; BUY/SELL hook data
-defaults to empty and is configured only when the hook requires it. Dynamic fees and return-delta
-hooks are rejected. Unknown actions, creator swaps, proxies, missing state, inactive/thin
-liquidity, excessive tick traversal, or an uncertain post-launch state are rejected before
-signing.
+Vietnamese usage and algorithm guide: [docs/HUONG_DAN_VI.md](docs/HUONG_DAN_VI.md).
+AWS notes: [docs/AWS_DEPLOY_VI.md](docs/AWS_DEPLOY_VI.md).
 
-## Important timing fact
+## What the default path supports
 
-The Nitro sequencer feed is not a public mempool. Its message contains the hash of a block the
-sequencer has already ordered and executed. The sniper therefore cannot insert into or race ahead
-of the atomic launch transaction. It reacts immediately for a subsequent transaction and uses the
-launch calldata to reconstruct the state expected after that transaction. A feed reorg, invalid
-signature, or sequence gap stops useful processing and reconnects from the last verified sequence.
+- canonical V4 `PositionManager` initialize + add-liquidity, in one or two transactions;
+- the same PositionManager calldata nested inside a generic `execute(...)`/smart-account wrapper;
+- Pons V2 native/WETH graduation through its dedicated local-state adapter;
+- native/WETH ↔ target, one pool, exact-input buy, one wallet and one trade;
+- zero hook and nonzero hooks without swap permissions automatically;
+- preconfigured static swap hooks, plus the built-in Pons return-delta hook adapter.
 
-This is transaction software, not a guarantee of profit or token safety. Test on a non-production
-deployment first. Public endpoints are rate-limited; use a production Robinhood-compatible node
-close to the sequencer for real use.
+The engine derives the complete `PoolKey` from launch calldata. Pool, fee, tick spacing, hook address,
+direction and liquidity ranges are not user inputs. Launchers that construct PositionManager calls
+entirely inside contract bytecode still require a small dedicated adapter; arbitrary Universal Router,
+dynamic-fee and unknown return-delta behavior are not guessed.
 
-## Install
+## Install and run
 
-Requirements: Rust 1.85+ and Foundry for building/deploying the executor.
+Requirements: Rust stable, Foundry for contract build/deployment, and a funded Robinhood Chain wallet.
 
 ```bash
 cp .env.example .env
-$EDITOR .env
+# Fill PRIVATE_KEY, BUY_AMOUNT_ETH and EXECUTOR_ADDRESS
 
 make build
 ./target/release/open-sniper setup
 ./target/release/open-sniper 0xTOKEN_ADDRESS
 ```
 
-The Makefile contains development-only targets: `make build`, `make check`, `make test`, and
-`make fmt`. None of them runs the sniper or broadcasts a transaction.
-
-Only the token address is passed at run time. The minimal `.env` contains the private key, buy
-amount, one-time deployed executor address, and approved token codehash. Robinhood endpoints,
-V4/WETH deployments, gas ceiling and strict risk limits have verified defaults; advanced overrides
-are documented in `.env.advanced.example`.
-
-Strict mode deliberately requires `KNOWN_TOKEN_CODEHASHES`. Compute a target's runtime bytecode
-hash before waiting for its launch:
-
-```bash
-cast code 0xTOKEN --rpc-url "$RPC_URL" | cast keccak
-```
-
-Add the result to the comma-separated allowlist. A codehash identifies bytecode, not governance or
-future behavior; proxy/delegatecall bytecode is rejected even if its hash is listed.
-
-## Setup output
-
-`open-sniper setup` validates the private key, wallet address, chain ID, RPC, feed handshake, direct
-sequencer RPC, balance, executor bytecode/owner/PoolManager, and configured V4/WETH bytecode.
-
-```text
-[OK] Wallet 0x...
-[OK] RPC (chain ID 4663)
-[OK] Sequencer Feed
-[OK] Sequencer RPC
-[OK] Executor
-[OK] Balance 0.10 ETH
-[OK] V4 contracts
-[OK] Telemetry logs/open-sniper.jsonl
-
-READY
-```
-
-The feed signer is configurable because sequencer keys can rotate. The example value was observed
-and checked as an L1 batch poster on 2026-07-27; re-verify it against the chain's L1
-`SequencerInbox` before production use and update `FEED_SIGNERS` after an authorized rotation.
-
-## Deploy the executor
-
-Do this on a test deployment first. No external Solidity dependency is required. The guarded
-mainnet script supplies the verified PoolManager/WETH defaults even when the minimal `.env` omits
-them, pins both runtime codehashes, checks chain ID 4663, and runs formatting/tests/build before it
-opens Foundry's interactive private-key prompt:
-
-```bash
-bash contracts/deploy-mainnet.sh
-```
-
-Use `CHECK_ONLY=1 bash contracts/deploy-mainnet.sh` for a no-prompt, no-broadcast preflight.
-
-Enter the private key at Foundry's prompt, then put the deployed address in `EXECUTOR_ADDRESS`.
-`open-sniper setup` refuses an executor whose immutable owner is not the configured wallet or whose
-immutable PoolManager differs from `V4_POOL_MANAGER`.
-
-Production defaults pinned by the script and Rust config:
-
-```text
-V4_POOL_MANAGER=0x8366a39cc670b4001a1121b8f6a443a643e40951
-WRAPPED_NATIVE_TOKEN=0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73
-```
-
-The contract is compiled with Solidity 0.8.26, optimizer runs 10,000, Cancun EVM and via-IR. The
-constructor also refuses dependencies with no runtime bytecode.
-
-The contract enforces, atomically:
-
-- owner-only calls and callback authentication;
-- exact PoolKey/PoolId, hook `extcodehash`, direction, amount, max spend, and block deadline;
-- exact-input full consumption and a hard `sqrtPriceLimitX96`;
-- optional probe buy → real token receipt → probe sell → real settlement;
-- output measured as the owner's actual ERC-20 balance increase;
-- `actualReceived >= minAmountOut`, where Rust chose the stricter absolute-price and simulation
-  minimum.
-
-A successful sell probe proves only that the transfers and sell worked in that execution state. It
-cannot prevent a mutable owner from later pausing, blacklisting, changing tax, upgrading code, or
-changing permissions. Strict V1 therefore rejects proxy/delegatecall tokens.
-
-## Dry run
+Useful commands:
 
 ```bash
 ./target/release/open-sniper 0xTOKEN_ADDRESS --dry-run
+./target/release/open-sniper 0xTOKEN_ADDRESS --verbose
+./target/release/open-sniper replay fixtures/feed/normal_launch.json
+make check
+make test
 ```
 
-Dry-run mode performs verified feed decoding, detection, post-launch state construction, the sell
-probe simulation, full tick-by-tick swap simulation, risk checks, executor calldata construction,
-nonce reservation, and local signing. It prints pool/price/output/guard details and never submits.
+`--dry-run` follows detection, local simulation, risk calculation, transaction encoding and signing,
+but never broadcasts. Normal mode sends a signed transaction, so run `setup` first.
 
-## Feed capture replay
+## Minimal configuration
 
-Save each raw WebSocket text frame as one JSON line, then run:
+```env
+PRIVATE_KEY=
+BUY_AMOUNT_ETH=0.10
+EXECUTOR_ADDRESS=
+```
+
+Robinhood endpoints, chain ID, official V4 addresses, WETH, gas ceiling and balanced risk defaults are
+compiled in. Startup verifies the live chain and deployed code before waiting. Advanced overrides are
+in [.env.advanced.example](.env.advanced.example); they are not needed for the common path.
+
+If an old `.env` overrides `RPC_URL` and `setup` reports that `eth_getCode` is unavailable, remove that
+override or set `RPC_URL=https://rpc.mainnet.chain.robinhood.com`.
+
+The private key is parsed and used only in process memory, zeroized on drop, never sent to RPC and
+never written to telemetry. Signed raw transactions are not logged.
+
+## Executor deployment
+
+The deployed executor address must be owned by the same wallet as `PRIVATE_KEY`.
 
 ```bash
-./target/release/open-sniper replay fixtures/feed/capture.json
+cd contracts
+CHECK_ONLY=1 bash deploy-mainnet.sh
+bash deploy-mainnet.sh
 ```
 
-Replay never broadcasts. Captured messages with `signatureV2` are verified exactly as live
-messages. Synthetic fixtures may omit the signature only in replay mode. The included fixture uses
-placeholder PositionManager `0x0000000000000000000000000000000000000010`; the automated replay
-test supplies that address.
+Copy Foundry's `Deployed to:` value into `EXECUTOR_ADDRESS`. The script validates chain ID and pinned
+PoolManager/WETH runtime code before deployment. The current `snipe` ABI remains compatible with the
+previous deployed executor; redeploying the current source additionally enables unpinned hooks whose
+address has no V4 swap permission bits.
+
+## Safety policy
+
+The default policy deliberately does not require a known token codehash, launch factory or LP-lock
+proof. Acceptance is based on the trade state that can be calculated and enforced:
+
+1. Reconstruct the post-launch pool locally from initialize and liquidity calldata.
+2. Require active liquidity and simulate a depth probe of `2 × BUY_AMOUNT_ETH` inside the hard price
+   boundary.
+3. Simulate the optional atomic 0.5% buy/sell probe and the main buy.
+4. Reject if average price premium or final price impact exceeds 10%, or more than 8 initialized ticks
+   are crossed.
+5. Set `minAmountOut = max(absolute-price minimum, 98% of simulated output)` and calculate the matching
+   `sqrtPriceLimitX96`.
+6. The executor checks owner, PoolKey/PoolId, hook policy, amount, max spend, L2 deadline, full input
+   consumption, hard sqrt-price limit and the owner's real token balance increase. Any failed check
+   reverts the whole transaction.
+
+This protects against thin liquidity, a price move before execution, partial fill, many transfer-tax
+behaviors and a sell failure in the current execution state. It cannot prove that the launch seed price
+itself is economically fair for an arbitrary direct pool, nor prevent an administrator from changing a
+mutable token later. Pons has a stronger independent curve reference; a generic direct launch does not.
+
+Unknown swap-enabled hooks remain fail-closed unless their codehash and required BUY/SELL `hookData`
+were loaded before waiting. Discovering arbitrary hookData after detection is neither reliable nor a
+latency-safe operation; known bytes are decoded and hashed at startup and add only calldata-copy cost.
+
+## Latency design and telemetry
+
+After launch detection the hot path performs no balance, nonce, code, metadata, quoter, estimate-gas or
+database request. It decodes, simulates, patches a prebuilt EIP-1559 template, signs locally and launches
+submission on a warm sequencer HTTP client. Receipt work runs separately.
+
+Structured JSONL telemetry is enabled by default at `logs/open-sniper.jsonl`. The hot task uses bounded
+`try_send`; if the queue is full, telemetry is dropped rather than delaying the trade. Records include
+decode/detect/risk/encode-sign/signal-to-send timings, decision details, submission RTT and receipt data.
+
+Run reproducible local and network benchmarks with:
 
 ```bash
-cargo test --test replay
+cargo run --release --bin open-sniper-bench
+cargo run --release --bin open-sniper-feed-bench
 ```
 
-## Latency and safety model
+Latest measured results and machine details are in
+[docs/BENCHMARK_2026-08-12.md](docs/BENCHMARK_2026-08-12.md). Numbers are runtime measurements, not
+hard-coded claims.
 
-After detection there are no balance, nonce, code, metadata, quote, estimation, storage, or other
-RPC calls before submission. Nonce, gas, token bytecode/decimals, wallet balance, executor state,
-and contract configuration are loaded before waiting. The hot task measures real feed decode,
-detection, simulation/risk, encoding/signing, and signal-to-send durations. The identical signed raw
-transaction can be sent concurrently to `SEQUENCER_RPC` and `FALLBACK_SUBMIT_RPC`.
-
-Live status/file I/O never runs between signing and submission. The direct sequencer request is
-spawned first; structured events are then offered with non-blocking `try_send` to a bounded queue,
-and console reporting waits for a submission response. A dedicated OS thread writes JSONL in
-64 KiB batches to `logs/open-sniper.jsonl`, flushes every 250 ms, uses mode `0600`, and rotates at
-64 MiB to `.jsonl.1`. If the queue is full or the writer has failed, telemetry is dropped and
-counted instead of delaying the trade. No private key or signed raw transaction is logged.
-
-Useful production checks:
-
-```bash
-tail -f logs/open-sniper.jsonl
-jq 'select(.event == "opportunity" or .event == "submission")' logs/open-sniper.jsonl
-```
-
-The JSONL records launch/pool/hook/transaction hashes, reject reasons, predicted output,
-`signal_to_send_us`, per-endpoint request/response latency, receipt status, gas, spend/received, and
-the cumulative dropped-event count. `--verbose` enables synchronous diagnostic tracing and should
-not be used for latency-sensitive production runs.
-
-V4 math covers sqrt-price math, TickMath, exact-input swap steps, fees, initialized tick traversal,
-and liquidity crossing. Hard maximum-price calculations use integer rational arithmetic; they do not
-derive safety from a manipulable current quote or an HTTP price API.
-
-The current implementation intentionally does **not** claim support for Universal Router launches,
-creator swaps in the launch transaction, dynamic/return-delta hooks, pre-existing pools, mutable
-proxies, arbitrary launchpads, multi-pool routing, multiple wallets, or multiple simultaneous
-trades. Those paths fail closed rather than making an unsafe approximation.
-
-For a codehash-trusted static-fee hook, configure `HOOK_CODEHASH`; BUY/SELL hook data default to
-empty bytes and only need configuration when that hook requires nonempty data. `HOOK_ADDRESS` is
-an optional extra pin. Hook data is decoded and hashed during
-startup, so no hook RPC occurs after detection. The executor atomically checks both data hashes and
-the hook codehash. Generic hook-data inference is intentionally absent: arbitrary bytes may contain
-sender-bound signatures, proofs, deadlines, or referrers, and liquidity hook data need not be valid
-swap hook data. The detector accepts ABI-valid liquidity hook data from the observed launch but
-never reuses it for BUY or SELL.
-
-## Reproducible hot-path benchmark
-
-Run the benchmark in release mode; its fixture and signing key are synthetic and it never connects
-to a network or broadcasts:
-
-```bash
-cargo run --release --bin open-sniper-bench -- 20000
-```
-
-The report contains min/p50/p95/p99/mean for in-memory feed decoding, raw transaction decoding,
-launch detection, real YARD replay/rejection, V4 math, sell-probe risk paths, hook-data sizes,
-non-blocking telemetry enqueue, encoding/signing, and combined pipelines. A second read-only benchmark measures signed live-feed
-decode and warm public/sequencer endpoint RTT:
-
-```bash
-cargo run --release --bin open-sniper-feed-bench -- 20
-```
-
-It submits only deliberately invalid empty bytes for the endpoint health/RTT probe; no transaction
-can be broadcast. Full results and limitations are in
-[docs/BENCHMARK_2026-08-12.md](docs/BENCHMARK_2026-08-12.md).
-
-## Verification
+## Validation
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo build --release
 
 cd contracts
 forge fmt --check
 forge test
-forge build
+forge build --sizes
 ```
+
+This software can spend real funds. Review configuration, use `--dry-run`, and start with a small amount.

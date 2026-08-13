@@ -1,0 +1,14 @@
+[
+  {"name":"normal_v4_pool","expected":"accept","enforced_by":"rust_simulator_and_executor"},
+  {"name":"no_liquidity","expected":"reject","enforced_by":"rust_simulator"},
+  {"name":"thin_liquidity","expected":"reject","enforced_by":"rust_hard_price_limit"},
+  {"name":"unknown_swap_hook","expected":"reject","enforced_by":"rust_hook_permissions_and_executor_codehash"},
+  {"name":"transfer_tax_token","expected":"reject","enforced_by":"executor_real_balance_guard"},
+  {"name":"sell_restricted_token","expected":"reject","enforced_by":"executor_atomic_sell_probe"},
+  {"name":"price_moves_before_execution","expected":"revert","enforced_by":"executor_sqrt_price_limit_and_full_input_guard"},
+  {"name":"direct_canonical_pool","expected":"accept","enforced_by":"rust_depth_price_simulation_and_executor"},
+  {"name":"malicious_seed_price","expected":"reject","enforced_by":"rust_verified_curve_seed_deviation_guard"},
+  {"name":"insufficient_locked_quote","expected":"reject","enforced_by":"rust_adaptive_depth_and_locked_reserve_guard"},
+  {"name":"graduation_state_changes","expected":"revert","enforced_by":"executor_sqrt_price_limit_min_out_and_deadline"},
+  {"name":"verified_pons_v2_graduation","expected":"accept","enforced_by":"pons_adapter_local_reconstruction_and_executor"}
+]

@@ -184,20 +184,24 @@ pub fn simulate_sell_probe_then_buy(
     probe_in: U256,
     main_in: U256,
     buy_limit: U256,
+    output_fee_bps: u16,
 ) -> Result<ProbeSimulation> {
-    let probe_buy = simulate_exact_input(initial, buy_zero_for_one, probe_in, buy_limit)?;
+    let mut probe_buy = simulate_exact_input(initial, buy_zero_for_one, probe_in, buy_limit)?;
+    apply_output_fee(&mut probe_buy, output_fee_bps)?;
     let sell_limit = if buy_zero_for_one {
         MAX_SQRT_PRICE_DECIMAL.parse::<U256>()? - U256::from(1)
     } else {
         U256::from(MIN_SQRT_PRICE + 1)
     };
-    let probe_sell = simulate_exact_input(
+    let mut probe_sell = simulate_exact_input(
         &probe_buy.state,
         !buy_zero_for_one,
         probe_buy.amount_out,
         sell_limit,
     )?;
-    let main = simulate_exact_input(&probe_sell.state, buy_zero_for_one, main_in, buy_limit)?;
+    apply_output_fee(&mut probe_sell, output_fee_bps)?;
+    let mut main = simulate_exact_input(&probe_sell.state, buy_zero_for_one, main_in, buy_limit)?;
+    apply_output_fee(&mut main, output_fee_bps)?;
     let gross = probe_in
         .checked_add(main_in)
         .ok_or_else(|| anyhow::anyhow!("probe spend overflow"))?;
@@ -209,6 +213,15 @@ pub fn simulate_sell_probe_then_buy(
         main,
         net_quote_spend,
     })
+}
+
+pub fn apply_output_fee(result: &mut SimulationResult, fee_bps: u16) -> Result<()> {
+    if fee_bps > 10_000 {
+        bail!("hook output fee exceeds 10000 bps");
+    }
+    result.amount_out =
+        result.amount_out * U256::from(10_000_u16 - fee_bps) / U256::from(10_000_u16);
+    Ok(())
 }
 
 fn cross_liquidity(current: u128, net: i128, zero_for_one: bool) -> Result<u128> {
@@ -290,5 +303,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn known_return_delta_hook_fee_reduces_real_output_only() {
+        let mut result = SimulationResult {
+            amount_in: U256::from(100),
+            amount_out: U256::from(1_000),
+            fee_amount: U256::ZERO,
+            final_sqrt_price_x96: q96(),
+            final_tick: 0,
+            final_liquidity: 1,
+            ticks_crossed: 0,
+            state: pool(1),
+        };
+        apply_output_fee(&mut result, 150).unwrap();
+        assert_eq!(result.amount_out, U256::from(985));
+        assert_eq!(result.final_sqrt_price_x96, q96());
     }
 }

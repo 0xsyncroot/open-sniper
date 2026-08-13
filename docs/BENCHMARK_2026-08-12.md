@@ -14,24 +14,32 @@ trong sample.
 
 | Case | min | p50 | p95 | p99 | mean |
 |---|---:|---:|---:|---:|---:|
-| feed JSON + base64 + Nitro/RLP | 3,12 µs | 3,25 µs | 4,44 µs | 5,07 µs | 3,45 µs |
-| raw transaction RLP decode | 2,09 µs | 2,11 µs | 3,00 µs | 3,15 µs | 2,22 µs |
-| atomic multicall launch detection | 14,10 µs | 14,54 µs | 18,09 µs | 39,88 µs | 15,80 µs |
-| split initialize → add detection | 15,54 µs | 15,91 µs | 19,66 µs | 41,62 µs | 17,12 µs |
-| replay launch YARD thật + reject | 21,71 µs | 22,55 µs | 27,72 µs | 38,12 µs | 23,66 µs |
-| V4 exact-input math | 11,13 µs | 11,51 µs | 13,18 µs | 19,61 µs | 12,18 µs |
-| full risk, không sell probe | 23,69 µs | 24,18 µs | 28,64 µs | 55,70 µs | 25,93 µs |
-| full risk, có sell probe | 45,87 µs | 47,37 µs | 58,85 µs | 100,89 µs | 50,63 µs |
-| telemetry bounded `try_send` | 47 ns | 50 ns | 67 ns | 140 ns | 53 ns |
-| executor encode + sign, data rỗng | 27,00 µs | 27,45 µs | 32,53 µs | 57,55 µs | 28,67 µs |
-| encode + sign, BUY/SELL data 32 B | 27,46 µs | 27,86 µs | 33,01 µs | 48,67 µs | 28,91 µs |
-| encode + sign, BUY/SELL data 128 B | 28,18 µs | 28,61 µs | 35,01 µs | 58,15 µs | 30,23 µs |
-| encode + sign, BUY/SELL data 512 B | 30,53 µs | 30,92 µs | 36,50 µs | 58,38 µs | 32,11 µs |
-| full risk + sign, không probe | 53,16 µs | 54,96 µs | 67,52 µs | 103,90 µs | 58,08 µs |
-| full risk + sign, có probe | 78,26 µs | 80,45 µs | 100,54 µs | 156,70 µs | 85,22 µs |
-| raw decode → detect → simulate → sign | 58,60 µs | 60,30 µs | 71,47 µs | 103,63 µs | 63,15 µs |
+| feed JSON + base64 + Nitro/RLP | 3,21 µs | 3,28 µs | 3,38 µs | 4,29 µs | 3,50 µs |
+| raw transaction RLP decode | 2,11 µs | 2,14 µs | 2,24 µs | 2,92 µs | 2,20 µs |
+| atomic multicall launch detection | 14,37 µs | 14,71 µs | 17,27 µs | 39,88 µs | 15,84 µs |
+| split initialize → add detection | 15,72 µs | 16,10 µs | 24,10 µs | 45,98 µs | 17,64 µs |
+| PositionManager trong wrapper | 14,99 µs | 15,41 µs | 18,40 µs | 41,09 µs | 16,92 µs |
+| replay launch YARD thật + reject | 22,23 µs | 22,65 µs | 25,68 µs | 40,89 µs | 23,69 µs |
+| Pons graduation reconstruction | 21,18 µs | 21,61 µs | 28,26 µs | 48,66 µs | 22,98 µs |
+| V4 exact-input math | 11,43 µs | 11,67 µs | 12,32 µs | 22,37 µs | 12,49 µs |
+| full risk, không sell probe | 23,87 µs | 24,61 µs | 29,16 µs | 50,57 µs | 26,24 µs |
+| full risk, có sell probe | 46,46 µs | 48,08 µs | 58,13 µs | 97,61 µs | 50,85 µs |
+| Pons risk + hook fee | 82,02 µs | 83,67 µs | 104,02 µs | 273,45 µs | 89,74 µs |
+| non-swap hook accept | 47,15 µs | 48,03 µs | 57,26 µs | 83,97 µs | 50,34 µs |
+| unknown swap hook reject | 21 ns | 23 ns | 24 ns | 24 ns | 22 ns |
+| thin liquidity reject | 1,32 µs | 1,37 µs | 1,43 µs | 1,76 µs | 1,46 µs |
+| telemetry bounded `try_send` | 48 ns | 51 ns | 151 ns | 246 ns | 73 ns |
+| executor encode + sign, data rỗng | 26,97 µs | 27,40 µs | 32,43 µs | 46,23 µs | 28,31 µs |
+| encode + sign, BUY/SELL data 32 B | 27,26 µs | 27,69 µs | 32,36 µs | 44,24 µs | 28,48 µs |
+| encode + sign, BUY/SELL data 128 B | 28,08 µs | 28,56 µs | 33,63 µs | 47,38 µs | 29,59 µs |
+| encode + sign, BUY/SELL data 512 B | 30,37 µs | 30,82 µs | 36,12 µs | 49,19 µs | 31,80 µs |
+| full risk + sign, không probe | 53,97 µs | 54,86 µs | 67,58 µs | 112,06 µs | 58,36 µs |
+| full risk + sign, có probe | 77,16 µs | 80,21 µs | 98,82 µs | 147,87 µs | 85,29 µs |
+| Pons risk + sign | 114,77 µs | 120,86 µs | 150,99 µs | 210,59 µs | 127,26 µs |
+| Pons reconstruct + risk + sign | 137,57 µs | 144,31 µs | 182,62 µs | 257,46 µs | 152,32 µs |
+| raw decode → detect → simulate → sign | 58,80 µs | 60,46 µs | 77,29 µs | 124,28 µs | 64,40 µs |
 
-Parse hex `hookData` 128 B được đo riêng: p50 `0,295 µs`, p99 `0,343 µs`; thao tác này chỉ chạy lúc
+Parse hex `hookData` 128 B được đo riêng: p50 `0,274 µs`, p99 `0,309 µs`; thao tác này chỉ chạy lúc
 startup. Fixture chính là EIP-1559 `PositionManager.multicall` synthetic, một position; benchmark
 cũng replay raw launch YARD lịch sử. Signing key synthetic, không có private key thật và không
 broadcast. Case split chạy đủ cả hai lần inspect: cache initialize rồi lookup/remove PoolId khi add
@@ -48,9 +56,9 @@ Lệnh:
 
 | Case thật | min | p50 | p95 | p99 | mean |
 |---|---:|---:|---:|---:|---:|
-| signed feed: verify signer + JSON/base64/Nitro/RLP, 425 tx | 111,11 µs | 169,65 µs | 279,16 µs | 279,16 µs | 182,10 µs |
-| public RPC warm `eth_blockNumber` RTT | 230,63 ms | 237,82 ms | 239,59 ms | 239,59 ms | 237,11 ms |
-| sequencer warm submission-probe RTT | 258,17 ms | 260,77 ms | 261,30 ms | 261,30 ms | 260,70 ms |
+| signed feed: verify signer + JSON/base64/Nitro/RLP, 1.299 tx | 161,66 µs | 232,77 µs | 420,97 µs | 420,97 µs | 254,13 µs |
+| public RPC warm `eth_blockNumber` RTT | 236,86 ms | 239,78 ms | 255,78 ms | 255,78 ms | 242,86 ms |
+| sequencer warm submission-probe RTT | 240,84 ms | 241,74 ms | 251,07 ms | 251,07 ms | 243,24 ms |
 
 Feed decode tính từ lúc WebSocket frame đã tới process, không gồm thời gian truyền trước đó. RPC
 dùng lại một reqwest connection; request warm-up đầu tiên bị loại. Submission probe gọi
@@ -59,18 +67,28 @@ dùng lại một reqwest connection; request warm-up đầu tiên bị loại. 
 
 ## 3. Kết luận có ích cho vận hành
 
-- Nút thắt trên máy này là vị trí mạng: khoảng `260,77 ms` p50 tới public sequencer endpoint, lớn
-  hơn toàn bộ CPU decision+probe+sign (`80,45 µs`) khoảng 3.200 lần. Production nên đặt host gần
+- Nút thắt trên máy này là vị trí mạng: khoảng `241,74 ms` p50 tới public sequencer endpoint, lớn
+  hơn toàn bộ Pons reconstruct+risk+probe+sign (`144,31 µs`) khoảng 1.675 lần. Production nên đặt host gần
   sequencer/endpoint chuyên dụng và đo lại chính region đó.
-- Telemetry bounded `try_send` chỉ tốn `50 ns` p50/`140 ns` p99 ở caller. Serialize, file I/O,
+- Telemetry bounded `try_send` chỉ tốn `51 ns` p50/`246 ns` p99 ở caller. Serialize, file I/O,
   flush và rotation chạy trên OS thread riêng; queue đầy sẽ drop thay vì chờ. Live code spawn
   submission trước cả telemetry enqueue lẫn console output.
-- Không cần tự tìm `hookData` trong hot path. Preload 128 B chỉ tốn `0,295 µs`; mang 128 B qua ký
+- Không cần tự tìm `hookData` trong hot path. Preload 128 B chỉ tốn `0,274 µs`; mang 128 B qua ký
   tăng khoảng `1,16 µs` p50 so với rỗng. Correctness của data/hook simulator mới là vấn đề.
-- Sell probe tăng khoảng `25,49 µs` p50 ở full risk+sign. Mức này rất nhỏ so với RTT và đổi lại kiểm
-  tra buy→sell nguyên tử; strict default tiếp tục bật.
+- Sell probe tăng khoảng `25,35 µs` p50 ở full risk+sign. Mức này rất nhỏ so với RTT và đổi lại kiểm
+  tra buy→sell nguyên tử; default tiếp tục bật.
 - p99 detection/risk cao hơn p50 cho thấy scheduling/cache jitter có thật. Khi chạy production cần
   pin CPU/giảm noisy neighbor và benchmark lại trên đúng binary/host.
+- Case Pons dùng số thật của một graduation native 4,2 ETH, `BUY_AMOUNT=0,10 ETH`, stress depth 2×,
+  hook output fee 1% và sell probe 0,5%. Vì vậy `144,31 µs` p50 là case production hữu ích hơn
+  microbenchmark pool synthetic. p99 vẫn dưới `0,3 ms` trên host này.
+- Wrapper scan chỉ thêm khoảng `0,70 µs` p50 so với top-level multicall, trong khi mở rộng được các
+  smart-account `execute(...)` có mang nguyên calldata PositionManager.
+- Unknown swap hook reject ở `23 ns` p50 và thin-liquidity reject ở `1,37 µs`: fail-fast không làm
+  nghẽn pipeline. Non-swap hook accept có chi phí gần như zero-hook vì chạy cùng V4 simulator.
+- Stress depth 5× đã được thử nhưng reject chính graduation 4,2 ETH hợp lệ do 0,5 ETH đẩy giá quá
+  hard limit 10%. Default 2× là cân bằng coverage/rủi ro; direct pool vẫn không chứng minh seed price
+  ban đầu là fair.
 - Số này không phải cam kết signal→sequencer. Chưa có broadcast thật nên không đo được
   `send_started_at → sequencer accepted`; không được cộng/trừ các case chồng lặp để giả thành con số
   end-to-end.
@@ -93,3 +111,22 @@ YARD có `999.999.990` token supply. Tại đúng snapshot trace:
 Nếu quy đổi tham khảo với ETH/USD `1.624,95 USD` tại lúc kiểm tra thì ba mức xấp xỉ lần lượt
 `3,342 triệu`, `3,360 triệu` và `3,424 triệu USD`. Đây không phải market cap lịch sử tại launch;
 fork chạy trên state `latest`, sau khi pool đã có thêm liquidity/activity.
+
+## 5. Fork Pons V2 thực tế
+
+`SimulatePons.s.sol` chạy thành công trên latest Robinhood fork với token Pons native
+`0xc8af2c...c00d`, pool fee 0, tick spacing 200 và verified nonzero return-delta hook
+`0xE5e702...e044`. Không broadcast; executor được deploy tạm trong fork.
+
+```bash
+cd contracts
+forge script script/SimulatePons.s.sol:SimulatePons \
+  --fork-url https://rpc.mainnet.chain.robinhood.com -vvvv
+```
+
+Case mua 0,01 ETH, probe 0,5%, empty BUY/SELL hookData và hook codehash. Trace trước lần tinh gọn dùng
+`300.341 gas` cho `snipe`, net
+spend `0,009950994976082114 ETH`, main nhận
+`7.968.559,718026296350774104 token`. Output này chỉ chứng minh callback/return-delta fee,
+sell-probe và settlement chạy được trên state fork; `minAmountOut=1` và hard
+limit rộng được dùng riêng cho integration test, không phải policy mua production.
