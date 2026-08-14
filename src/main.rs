@@ -15,6 +15,8 @@ use open_sniper::{
     config::{Config, load_private_key},
     detector::{Detector, LaunchCandidate},
     feed::{FeedBlock, FeedOptions, run as run_feed},
+    mint::MintConfig,
+    mint_runtime,
     nonce::NonceManager,
     pons::PonsProfile,
     risk::{RiskDecision, analyze},
@@ -33,10 +35,19 @@ use tokio_tungstenite::connect_async;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, subcommand_precedence_over_arg = true)]
 struct Cli {
     /// Target ERC-20 token address.
     target: Option<String>,
+    /// Read the signing key from a mode-0600 regular file instead of PRIVATE_KEY.
+    #[arg(long, global = true, value_name = "PATH")]
+    private_key_file: Option<PathBuf>,
+    /// V4 buy amount in ETH; overrides BUY_AMOUNT_ETH.
+    #[arg(long, alias = "buy-amount-eth", value_name = "ETH")]
+    buy_amount: Option<String>,
+    /// V4 OpenSnipeExecutor address; overrides EXECUTOR_ADDRESS.
+    #[arg(long, alias = "executor-address", value_name = "ADDRESS")]
+    executor: Option<String>,
     /// Build, simulate and sign but never broadcast.
     #[arg(long)]
     dry_run: bool,
@@ -53,6 +64,23 @@ enum Command {
     Setup,
     /// Decode and evaluate a saved sequencer feed fixture without broadcasting.
     Replay { fixture: PathBuf },
+    /// Fast fully on-chain OpenSea SeaDrop public mint.
+    Mint {
+        /// ERC-721 SeaDrop collection address.
+        collection: String,
+        /// robinhood (default), base, or shape.
+        #[arg(long)]
+        chain: Option<String>,
+        /// Number of NFTs to mint (default: MINT_QUANTITY or 1).
+        #[arg(long)]
+        quantity: Option<u64>,
+        /// Hard maximum unit mint price in ETH.
+        #[arg(long)]
+        max_price: Option<String>,
+        /// Sign and evaluate without broadcasting.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -66,13 +94,32 @@ async fn main() {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.verbose);
-    let config = Config::load()?;
-    let signer = LocalSigner::from_hex(load_private_key()?)?;
+    let signer = LocalSigner::from_hex(load_private_key(cli.private_key_file.as_deref())?)?;
 
     match cli.command {
-        Some(Command::Setup) => setup(&config, &signer).await,
-        Some(Command::Replay { fixture }) => run_replay(&config, &signer, fixture).await,
+        Some(Command::Setup) => {
+            let config =
+                Config::load_with_overrides(cli.buy_amount.as_deref(), cli.executor.as_deref())?;
+            setup(&config, &signer).await
+        }
+        Some(Command::Replay { fixture }) => {
+            let config =
+                Config::load_with_overrides(cli.buy_amount.as_deref(), cli.executor.as_deref())?;
+            run_replay(&config, &signer, fixture).await
+        }
+        Some(Command::Mint {
+            collection,
+            chain,
+            quantity,
+            max_price,
+            dry_run,
+        }) => {
+            let config = MintConfig::load(chain.as_deref(), quantity, max_price.as_deref())?;
+            mint_runtime::run(config, &signer, parse_address(&collection)?, dry_run).await
+        }
         None => {
+            let config =
+                Config::load_with_overrides(cli.buy_amount.as_deref(), cli.executor.as_deref())?;
             let target = cli
                 .target
                 .as_deref()

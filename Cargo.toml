@@ -1,9 +1,9 @@
 [package]
 name = "open-sniper"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-description = "Low-latency Uniswap V4 launch sniper for Robinhood Chain"
+description = "Low-latency Uniswap V4 launch sniper and OpenSea SeaDrop minter"
 
 [dependencies]
 alloy-primitives = { version = "1.3", features = ["serde"] }

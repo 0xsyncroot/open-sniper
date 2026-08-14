@@ -105,9 +105,13 @@ impl RpcClient {
     }
 
     pub async fn verify_robinhood_mainnet(&self) -> Result<()> {
+        self.verify_chain(ROBINHOOD_MAINNET_CHAIN_ID).await
+    }
+
+    pub async fn verify_chain(&self, expected: u64) -> Result<()> {
         let chain = self.chain_id().await?;
-        if chain != ROBINHOOD_MAINNET_CHAIN_ID {
-            bail!("RPC chain ID is {chain}, expected 4663");
+        if chain != expected {
+            bail!("RPC chain ID is {chain}, expected {expected}");
         }
         Ok(())
     }
@@ -160,6 +164,12 @@ impl RpcClient {
         let result = self.request("eth_gasPrice", json!([])).await?;
         u128::try_from(decode_hex_quantity(string_result(&result)?)?)
             .context("gas price exceeds u128")
+    }
+
+    pub async fn max_priority_fee_per_gas(&self) -> Result<u128> {
+        let result = self.request("eth_maxPriorityFeePerGas", json!([])).await?;
+        u128::try_from(decode_hex_quantity(string_result(&result)?)?)
+            .context("priority fee exceeds u128")
     }
 
     pub async fn code(&self, address: Address) -> Result<Vec<u8>> {

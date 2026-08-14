@@ -1,0 +1,4 @@
+interface:
+  display_name: "Open Sniper Operator"
+  short_description: "Safely run V4 snipes and SeaDrop mints"
+  default_prompt: "Use $open-sniper to prepare and safely run a dry-run V4 snipe or OpenSea SeaDrop mint."

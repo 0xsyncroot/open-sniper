@@ -1,4 +1,10 @@
-use std::{collections::HashSet, env, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use alloy_primitives::{Address, U256, utils::parse_ether};
 use anyhow::{Context, Result, bail};
@@ -53,6 +59,15 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
+        Self::load_with_overrides(None, None)
+    }
+
+    /// Load configuration while allowing non-secret command-line values to
+    /// override their environment equivalents.
+    pub fn load_with_overrides(
+        buy_amount_eth: Option<&str>,
+        executor_address: Option<&str>,
+    ) -> Result<Self> {
         dotenvy::dotenv().ok();
 
         let chain_id = parse_or("CHAIN_ID", ROBINHOOD_MAINNET_CHAIN_ID)?;
@@ -71,8 +86,12 @@ impl Config {
             sequencer_rpc: defaulted("SEQUENCER_RPC", DEFAULT_SEQUENCER_RPC),
             fallback_submit_rpc: optional("FALLBACK_SUBMIT_RPC"),
             chain_id,
-            buy_amount: parse_ether(&defaulted("BUY_AMOUNT_ETH", "0.10"))
-                .context("BUY_AMOUNT_ETH must be an ETH decimal amount")?,
+            buy_amount: parse_ether(&override_or_default(
+                buy_amount_eth,
+                "BUY_AMOUNT_ETH",
+                "0.10",
+            ))
+            .context("--buy-amount/BUY_AMOUNT_ETH must be an ETH decimal amount")?,
             max_price_premium_bps: bps("MAX_PRICE_PREMIUM_BPS", 1000)?,
             max_price_impact_bps: bps("MAX_PRICE_IMPACT_BPS", 1000)?,
             simulation_tolerance_bps: bps("SIMULATION_TOLERANCE_BPS", 200)?,
@@ -83,7 +102,7 @@ impl Config {
             enable_sell_probe: bool_or("ENABLE_SELL_PROBE", true)?,
             sell_probe_bps: u16::try_from(bps("SELL_PROBE_BPS", 50)?)?,
             min_probe_return_bps: u16::try_from(bps("MIN_SELL_PROBE_RETURN_BPS", 9000)?)?,
-            executor: address("EXECUTOR_ADDRESS")?,
+            executor: override_address(executor_address, "EXECUTOR_ADDRESS", "--executor")?,
             pool_manager: address_or("V4_POOL_MANAGER", DEFAULT_POOL_MANAGER)?,
             position_manager: address_or("V4_POSITION_MANAGER", DEFAULT_POSITION_MANAGER)?,
             universal_router: address_or("V4_UNIVERSAL_ROUTER", DEFAULT_UNIVERSAL_ROUTER)?,
@@ -135,12 +154,56 @@ impl Config {
     }
 }
 
-pub fn load_private_key() -> Result<String> {
+/// Load a private key from a restricted secret file when explicitly provided,
+/// otherwise fall back to PRIVATE_KEY from the environment/.env.
+///
+/// A raw command-line key is deliberately unsupported because command-line
+/// values are commonly exposed through process listings, shell history and
+/// automation logs.
+pub fn load_private_key(private_key_file: Option<&Path>) -> Result<String> {
+    if let Some(path) = private_key_file {
+        return load_private_key_file(path);
+    }
+
+    dotenvy::dotenv().ok();
     required("PRIVATE_KEY")
 }
 
+fn load_private_key_file(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect private key file {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!("private key file must not be a symbolic link");
+    }
+    if !metadata.is_file() {
+        bail!("private key path must be a regular file");
+    }
+    if metadata.len() > 1024 {
+        bail!("private key file is unexpectedly large");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!(
+                "private key file permissions are too broad; run: chmod 600 {}",
+                path.display()
+            );
+        }
+    }
+
+    let value = fs::read_to_string(path)
+        .with_context(|| format!("cannot read private key file {}", path.display()))?;
+    if value.trim().is_empty() {
+        bail!("private key file must not be empty");
+    }
+    Ok(value)
+}
+
 fn required(name: &str) -> Result<String> {
-    let value = env::var(name).with_context(|| format!("missing {name} in .env"))?;
+    let value = env::var(name).with_context(|| format!("missing {name} in environment/.env"))?;
     if value.trim().is_empty() {
         bail!("{name} must not be empty");
     }
@@ -155,8 +218,21 @@ fn defaulted(name: &str, default: &str) -> String {
     optional(name).unwrap_or_else(|| default.to_owned())
 }
 
-fn address(name: &str) -> Result<Address> {
-    Address::from_str(&required(name)?).with_context(|| format!("invalid {name}"))
+fn override_or_default(value: Option<&str>, name: &str, default: &str) -> String {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| optional(name))
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn override_address(value: Option<&str>, name: &str, argument: &str) -> Result<Address> {
+    let value = value
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| optional(name))
+        .with_context(|| format!("missing {argument} or {name} in environment/.env"))?;
+    Address::from_str(&value).with_context(|| format!("invalid {argument}/{name}"))
 }
 
 fn address_or(name: &str, default: &str) -> Result<Address> {
@@ -221,4 +297,57 @@ fn address_set_or(name: &str, default: &str) -> Result<HashSet<Address>> {
         .filter(|value| !value.is_empty())
         .map(|value| Address::from_str(value).with_context(|| format!("invalid {name}")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_values_override_defaults() {
+        assert_eq!(
+            override_or_default(Some("0.25"), "OPEN_SNIPER_TEST_UNSET", "0.10"),
+            "0.25"
+        );
+        assert_eq!(
+            override_address(
+                Some("0x0000000000000000000000000000000000000001"),
+                "OPEN_SNIPER_TEST_UNSET",
+                "--executor"
+            )
+            .unwrap(),
+            Address::with_last_byte(1)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_requires_private_permissions() {
+        use std::{
+            fs::OpenOptions,
+            io::Write,
+            os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        };
+
+        let path = env::temp_dir().join(format!(
+            "open-sniper-key-permissions-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"01\n").unwrap();
+        drop(file);
+
+        assert_eq!(load_private_key(Some(&path)).unwrap(), "01\n");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_private_key(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("permissions are too broad"));
+        fs::remove_file(path).unwrap();
+    }
 }

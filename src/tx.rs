@@ -53,6 +53,19 @@ impl TransactionTemplate {
             bail!("executor call value exceeds Solidity field width");
         }
         let data = encode_snipe(call);
+        self.sign_call(signer, nonce, call.max_spend, &data)
+    }
+
+    /// Sign an arbitrary EIP-1559 contract call using the already prepared fee
+    /// and chain template. This is shared by the V4 executor and direct SeaDrop
+    /// public mints so both hot paths use the same small local signer.
+    pub fn sign_call(
+        &self,
+        signer: &LocalSigner,
+        nonce: u64,
+        value: U256,
+        data: &[u8],
+    ) -> Result<SignedTransaction> {
         let fields = vec![
             rlp_u256(U256::from(self.chain_id)),
             rlp_u256(U256::from(nonce)),
@@ -60,8 +73,8 @@ impl TransactionTemplate {
             rlp_u256(U256::from(self.max_fee_per_gas)),
             rlp_u256(U256::from(self.gas_limit)),
             rlp_bytes(self.to.as_slice()),
-            rlp_u256(call.max_spend),
-            rlp_bytes(&data),
+            rlp_u256(value),
+            rlp_bytes(data),
             rlp_list(&[]),
         ];
         let unsigned_body = rlp_list(&fields);
@@ -271,6 +284,24 @@ mod tests {
         };
         let signed = template.sign_snipe(&signer, 7, &call()).unwrap();
         assert_eq!(signed.raw[0], 2);
+        assert_eq!(signed.hash, keccak256(&signed.raw));
+    }
+
+    #[test]
+    fn locally_signs_arbitrary_contract_call() {
+        let signer = LocalSigner::from_hex(format!("{:064x}", 1)).unwrap();
+        let template = TransactionTemplate {
+            chain_id: 8453,
+            to: Address::with_last_byte(3),
+            gas_limit: 500_000,
+            max_fee_per_gas: 2_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+        };
+        let signed = template
+            .sign_call(&signer, 9, U256::from(123), &[0x16, 0x1a, 0xc2, 0x1f])
+            .unwrap();
+        assert_eq!(signed.raw[0], 2);
+        assert_eq!(signed.nonce, 9);
         assert_eq!(signed.hash, keccak256(&signed.raw));
     }
 

@@ -1,6 +1,6 @@
 # Open Sniper
 
-Low-latency Rust CLI for one exact-input Uniswap V4 launch buy on Robinhood Chain Mainnet.
+Low-latency Rust CLI for Uniswap V4 launch buys and fully on-chain OpenSea SeaDrop public mints.
 
 ```bash
 ./target/release/open-sniper 0xTOKEN_ADDRESS
@@ -8,6 +8,36 @@ Low-latency Rust CLI for one exact-input Uniswap V4 launch buy on Robinhood Chai
 
 Vietnamese usage and algorithm guide: [docs/HUONG_DAN_VI.md](docs/HUONG_DAN_VI.md).
 AWS notes: [docs/AWS_DEPLOY_VI.md](docs/AWS_DEPLOY_VI.md).
+OpenSea mint guide: [docs/MINT_OPENSEA_VI.md](docs/MINT_OPENSEA_VI.md).
+OpenClaw/agent skill guide: [docs/AGENT_SKILL_VI.md](docs/AGENT_SKILL_VI.md).
+
+## OpenSea public mint
+
+The mint path calls canonical SeaDrop directly from the configured wallet. It does not use an API,
+browser, V4 executor or remote signer.
+
+```bash
+# Robinhood Chain (default)
+./target/release/open-sniper mint 0xCOLLECTION --max-price 0.01
+
+# Base or Shape scheduled public drop
+./target/release/open-sniper mint 0xCOLLECTION --chain base --max-price 0.01
+./target/release/open-sniper mint 0xCOLLECTION --chain shape --max-price 0.01
+
+# Never broadcast
+./target/release/open-sniper mint 0xCOLLECTION --max-price 0.01 --dry-run
+```
+
+`--max-price` is the hard unit-price ceiling in ETH; it can instead be set once as
+`MINT_MAX_UNIT_PRICE_ETH`. If a public drop is already configured, the tool reads its price, schedule,
+wallet limit, supply and fee-recipient policy on startup, then prebuilds the exact-value transaction.
+An on-chain price change makes SeaDrop revert because `msg.value` must equal `quantity × mintPrice`.
+
+Robinhood activation transactions are detected from the signed Nitro feed and submitted directly to
+the sequencer. Base uses its preconfirmation submission endpoint; sniping a not-yet-configured Base
+activation requires `MINT_FEED` from a Flashblocks-aware WSS provider. Shape currently uses the
+already-configured on-chain `startTime` path because there is no equivalent default public low-latency
+feed. The three chains share ABI/guards/signing but keep separate transport and fee policy.
 
 ## What the default path supports
 
@@ -34,6 +64,28 @@ cp .env.example .env
 make build
 ./target/release/open-sniper setup
 ./target/release/open-sniper 0xTOKEN_ADDRESS
+```
+
+For automation/agents, keep the key out of arguments, process listings and logs. Put it in a
+mode-`0600` secret file (preferably under `/run/secrets`) and pass only its path; public V4 values may
+be passed directly:
+
+```bash
+./target/release/open-sniper \
+  --private-key-file /run/secrets/open-sniper.key \
+  --buy-amount 0.10 \
+  --executor 0xEXECUTOR \
+  0xTOKEN_ADDRESS
+```
+
+Arguments override `.env`; omitted arguments continue to use `PRIVATE_KEY`, `BUY_AMOUNT_ETH` and
+`EXECUTOR_ADDRESS`. A raw `--private-key 0x...` option is intentionally not available because it
+would expose the secret through shell history and the OS process list. OpenSea uses the same safe key
+source:
+
+```bash
+./target/release/open-sniper --private-key-file /run/secrets/open-sniper.key \
+  mint 0xCOLLECTION --max-price 0.01
 ```
 
 Useful commands:
@@ -84,7 +136,7 @@ address has no V4 swap permission bits.
 
 ## Safety policy
 
-The default policy deliberately does not require a known token codehash, launch factory or LP-lock
+The default policy deliberately does not require `KNOWN_TOKEN_CODEHASHES`, a known launch factory or LP-lock
 proof. Acceptance is based on the trade state that can be calculated and enforced:
 
 1. Reconstruct the post-launch pool locally from initialize and liquidity calldata.
@@ -123,6 +175,9 @@ Run reproducible local and network benchmarks with:
 ```bash
 cargo run --release --bin open-sniper-bench
 cargo run --release --bin open-sniper-feed-bench
+cargo run --release --bin open-sniper-mint-bench
+# Requires BASE_FLASHBLOCKS_WSS from a working Flashblocks-aware provider:
+cargo run --release --bin open-sniper-mint-feed-bench
 ```
 
 Latest measured results and machine details are in
