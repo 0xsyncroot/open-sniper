@@ -12,6 +12,13 @@ Tool chờ token được tạo pool/add liquidity, dựng trạng thái pool sa
 depth/giá, ký local và gửi thẳng sequencer. V1 chỉ làm một lệnh mua exact-input ETH/WETH ↔ token,
 một ví, một token và một pool trên Robinhood Chain Mainnet.
 
+Từ v0.3.0 có thêm nhánh OpenSea SeaDrop public mint hoàn toàn on-chain trên Robinhood, Base và Shape:
+[MINT_OPENSEA_VI.md](MINT_OPENSEA_VI.md). Nhánh mint tách feed/fee/submit theo từng chain và không dùng
+executor V4.
+
+Muốn cho OpenClaw hoặc agent vận hành an toàn, dùng skill tại `skills/open-sniper` và xem
+[AGENT_SKILL_VI.md](AGENT_SKILL_VI.md). Skill không chứa key và yêu cầu live authorization rõ ràng.
+
 Đường mặc định hiện nhận:
 
 - `PositionManager.multicall(initializePool, modifyLiquidities)`;
@@ -47,6 +54,27 @@ EXECUTOR_ADDRESS=
 - `PRIVATE_KEY`: khóa ví owner; không log, không gửi RPC, chỉ ký trong process.
 - `BUY_AMOUNT_ETH`: mức ETH tối đa cho một lệnh.
 - `EXECUTOR_ADDRESS`: địa chỉ ở dòng `Deployed to:` khi deploy contract.
+
+Có thể không để ba giá trị này trong `.env`. Với server/agent, nên cấp key qua secret file quyền
+`0600`, còn amount và executor truyền trực tiếp:
+
+```bash
+./target/release/open-sniper \
+  --private-key-file /run/secrets/open-sniper.key \
+  --buy-amount 0.10 \
+  --executor 0xEXECUTOR \
+  0xTOKEN
+```
+
+Thứ tự ưu tiên là argument rồi đến biến môi trường/`.env`. Vì vậy có thể dùng xen kẽ, ví dụ key trong
+`PRIVATE_KEY` nhưng amount truyền bằng `--buy-amount`. Tool cố ý không nhận `--private-key 0x...`:
+chuỗi đó sẽ hiện trong shell history, process list và dễ lọt vào log của agent. Chỉ đường dẫn file
+hiện ra; nội dung key vẫn chỉ được đọc trong process. File phải là regular file, không phải symlink,
+không lớn hơn 1 KiB và trên Linux không được có quyền group/other (`chmod 600`). Nên dùng `/run/secrets`
+hoặc systemd credential để file nằm trên tmpfs.
+
+`KNOWN_TOKEN_CODEHASHES` không cần cho policy V4 hiện tại. Tool đánh giá trạng thái pool, độ sâu, giá,
+hook và mô phỏng swap; không hard-reject chỉ vì token codehash chưa từng thấy.
 
 Endpoint Robinhood, chain ID `4663`, PoolManager, PositionManager, Universal Router, WETH, gas và
 risk defaults đã có trong binary. `setup` kiểm tra live chain/code trước khi chạy. Chỉ copy field từ
@@ -99,6 +127,13 @@ Chờ launch và mua thật:
 
 ```bash
 ./target/release/open-sniper 0xTOKEN
+```
+
+Lệnh không cần `.env` (nếu các endpoint/default khác được giữ nguyên):
+
+```bash
+./target/release/open-sniper --private-key-file /run/secrets/open-sniper.key \
+  --buy-amount 0.10 --executor 0xEXECUTOR 0xTOKEN
 ```
 
 Chạy đầy đủ nhưng không broadcast:

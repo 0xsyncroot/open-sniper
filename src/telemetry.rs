@@ -125,6 +125,21 @@ pub enum TelemetryEvent {
         request_us: u64,
         signal_to_response_us: u64,
     },
+    Mint {
+        status: &'static str,
+        chain: &'static str,
+        collection: Address,
+        quantity: u64,
+        unit_price: U256,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activation_tx_hash: Option<B256>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signed_tx_hash: Option<B256>,
+        encode_sign_us: u64,
+        signal_to_send_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Receipt {
         tx_hash: B256,
         status: String,

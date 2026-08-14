@@ -130,3 +130,32 @@ spend `0,009950994976082114 ETH`, main nhận
 `7.968.559,718026296350774104 token`. Output này chỉ chứng minh callback/return-delta fee,
 sell-probe và settlement chạy được trên state fork; `minAmountOut=1` và hard
 limit rộng được dùng riêng cho integration test, không phải policy mua production.
+
+## 6. OpenSea SeaDrop public mint — bổ sung 2026-08-14
+
+Lệnh:
+
+```bash
+./target/release/open-sniper-mint-bench
+```
+
+Fixture là calldata `multiConfigure` thật 1.796 B trên Robinhood Mainnet, transaction
+`0xa3eb73e2489a45e11cca0e2ef36119cd10bd756ad05ed6ee7242daaed80dc814`. Nó chứa public price,
+start/end, restricted fee-recipient policy và OpenSea fee recipient trong cùng transaction.
+
+| Case, 20.000 vòng | min | p50 | p95 | p99 | mean |
+|---|---:|---:|---:|---:|---:|
+| detect `multiConfigure` thật | 0,887 µs | 0,895 µs | 0,934 µs | 0,966 µs | 0,953 µs |
+| hard-price + wallet/supply guards | 0,014 µs | 0,016 µs | 0,017 µs | 0,017 µs | 0,016 µs |
+| encode `mintPublic` 132 B | 0,229 µs | 0,232 µs | 0,234 µs | 0,245 µs | 0,233 µs |
+| local EIP-1559 signing | 24,74 µs | 25,14 µs | 27,91 µs | 35,94 µs | 25,63 µs |
+| full activation signal → signed | 25,87 µs | 26,31 µs | 29,05 µs | 37,08 µs | 26,83 µs |
+
+Kết luận: decode SeaDrop + guard chỉ khoảng `1,1 µs`; ký chiếm phần lớn CPU, nhưng full local path
+vẫn `26,31 µs` p50. Robinhood network RTT cũ khoảng `241,74 ms` p50 nên vị trí host/đường mạng vẫn
+quan trọng hơn CPU khoảng 9.200 lần. Không có RPC trong path activation→sign→submit.
+
+Binary cũng đã dry-run state thật trên Robinhood, Base và Shape. Không broadcast. Base public
+Flashblocks WSS documented endpoint trả HTTP 405 từ host này; vì vậy activation feed benchmark yêu
+cầu `BASE_FLASHBLOCKS_WSS` của provider tương thích, còn scheduled `startTime` và preconf HTTP submit
+vẫn hoạt động với default.
