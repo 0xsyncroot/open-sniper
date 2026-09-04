@@ -1,0 +1,133 @@
+name: Release portable binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: open-sniper-x86_64-unknown-linux-musl
+            cross: true
+            rustflags: ""
+          - runner: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+            asset: open-sniper-aarch64-unknown-linux-musl
+            cross: true
+            rustflags: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: open-sniper-x86_64-apple-darwin
+            cross: false
+            rustflags: ""
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: open-sniper-aarch64-apple-darwin
+            cross: false
+            rustflags: ""
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            asset: open-sniper-x86_64-pc-windows-msvc.exe
+            cross: false
+            rustflags: "-C target-feature=+crt-static"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Match tag and Cargo version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          test "$tag_version" = "$cargo_version"
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --locked --release --target "${{ matrix.target }}" --bin open-sniper
+          else
+            cargo build --locked --release --target "${{ matrix.target }}" --bin open-sniper
+          fi
+      - name: Package and checksum
+        shell: bash
+        run: |
+          mkdir -p dist
+          source="target/${{ matrix.target }}/release/open-sniper"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            source="${source}.exe"
+          fi
+          cp "$source" "dist/${{ matrix.asset }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod 0755 "dist/${{ matrix.asset }}"
+          fi
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            else
+              shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            fi
+          )
+      - name: Verify Linux static linkage
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          file "dist/${{ matrix.asset }}"
+          file "dist/${{ matrix.asset }}" | grep -Eq "static-pie linked|statically linked"
+      - name: Smoke-test native macOS/Windows binary
+        if: matrix.cross == false
+        shell: bash
+        run: |
+          expected="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          "dist/${{ matrix.asset }}" --version | grep -F " $expected"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Add installers and version metadata
+        run: |
+          cp install.sh install.ps1 dist/
+          chmod 0755 dist/install.sh
+          printf '%s\n' "${GITHUB_REF_NAME#v}" > dist/open-sniper-version.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Open Sniper $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

@@ -37,6 +37,14 @@ multi-hop, dynamic fee và return-delta hook chưa biết vẫn bị bỏ qua v�
 
 ## 2. Cài đặt và cấu hình tối thiểu
 
+Cách khuyến nghị cho máy vận hành là cài binary đã đóng gói từ GitHub Release; không cần Rust,
+Cargo hoặc Foundry. README có lệnh riêng cho Linux x86_64/ARM64, macOS Intel/Apple Silicon và Windows
+x64, cùng cơ chế kiểm SHA-256, upgrade và uninstall:
+
+- [Cài đặt từ Release và các lệnh cơ bản](../README.md#cài-đặt-từ-github-release)
+
+Phần `git clone` dưới đây chỉ dành cho developer muốn tự build/audit source:
+
 ```bash
 git clone <repo-url>
 cd open-sniper
@@ -48,12 +56,26 @@ Chỉ điền:
 ```env
 PRIVATE_KEY=
 BUY_AMOUNT_ETH=0.10
-EXECUTOR_ADDRESS=
+EXECUTOR_ADDRESS=0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585
 ```
 
 - `PRIVATE_KEY`: khóa ví owner; không log, không gửi RPC, chỉ ký trong process.
 - `BUY_AMOUNT_ETH`: mức ETH tối đa cho một lệnh.
-- `EXECUTOR_ADDRESS`: địa chỉ ở dòng `Deployed to:` khi deploy contract.
+- `EXECUTOR_ADDRESS`: OpenSnipeExecutor production đã triển khai trên Robinhood Mainnet.
+
+Thông tin đã kiểm tra trực tiếp on-chain:
+
+| Thuộc tính | Giá trị |
+|---|---|
+| Chain ID | `4663` |
+| Executor | `0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585` |
+| Owner duy nhất | `0x73563C80EC239815bCFe5903AB062d604fad759B` |
+| V4 PoolManager | `0x8366a39CC670B4001A1121B8F6A443A643e40951` |
+| Wrapped native | `0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73` |
+
+Contract là owner-only. `PRIVATE_KEY` phải sinh ra đúng địa chỉ owner trong bảng. Ví khác không thể gọi
+executor này; phải deploy executor riêng rồi thay `EXECUTOR_ADDRESS`. Lệnh `setup` kiểm tra bytecode,
+owner và PoolManager trước khi bắt đầu lắng nghe, nên sai ví/sai contract sẽ dừng ngay và không gửi tiền.
 
 Có thể không để ba giá trị này trong `.env`. Với server/agent, nên cấp key qua secret file quyền
 `0600`, còn amount và executor truyền trực tiếp:
@@ -62,7 +84,7 @@ Có thể không để ba giá trị này trong `.env`. Với server/agent, nên
 ./target/release/open-sniper \
   --private-key-file /run/secrets/open-sniper.key \
   --buy-amount 0.10 \
-  --executor 0xEXECUTOR \
+  --executor 0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585 \
   0xTOKEN
 ```
 
@@ -82,7 +104,8 @@ risk defaults đã có trong binary. `setup` kiểm tra live chain/code trước
 
 Nếu `.env` cũ có `RPC_URL` và setup báo `eth_getCode does not exist/is not available`, xóa dòng đó
 hoặc đổi sang `https://rpc.mainnet.chain.robinhood.com`. Public RPC mặc định đã được test với executor
-`0xc8c12acb329Cdf4C62d560501d1f4A6a508FB1ED` và trả `READY` ngày 2026-08-12.
+`0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585`. Owner, PoolManager và wrapped native của deployment
+này đã được đọc lại trực tiếp trên Robinhood Mainnet ngày 2026-08-14.
 
 Build:
 
@@ -92,7 +115,16 @@ make build
 
 `make build` chỉ compile Rust và Solidity, không chạy sniper và không broadcast.
 
-## 3. Deploy executor một lần
+## 3. Executor production và khi nào cần deploy
+
+Với owner wallet `0x73563C80EC239815bCFe5903AB062d604fad759B`, dùng luôn:
+
+```env
+EXECUTOR_ADDRESS=0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585
+```
+
+Không deploy lại mỗi lần snip. Chỉ chạy phần deploy dưới đây nếu đổi owner wallet hoặc chủ động nâng
+cấp source contract:
 
 ```bash
 cd contracts
@@ -133,7 +165,9 @@ Lệnh không cần `.env` (nếu các endpoint/default khác được giữ ngu
 
 ```bash
 ./target/release/open-sniper --private-key-file /run/secrets/open-sniper.key \
-  --buy-amount 0.10 --executor 0xEXECUTOR 0xTOKEN
+  --buy-amount 0.10 \
+  --executor 0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585 \
+  0xTOKEN
 ```
 
 Chạy đầy đủ nhưng không broadcast:
@@ -306,6 +340,11 @@ Hot task dùng bounded `try_send`; queue đầy thì bỏ log chứ không chờ
 chạy riêng. Không ghi private key hoặc signed raw transaction. Các field chính gồm sequence, launch tx,
 PoolId, hook, source, reject reason, output dự đoán, `feed_decode_us`, `detect_us`, `risk_us`,
 `encode_sign_us`, `signal_to_send_us`, submission RTT và receipt.
+
+Nhánh scheduled OpenSea từ v0.3.1 còn ghi `reference_kind`, `deadline_lateness_us`, thời gian warm-up
+và deadline→HTTP-request. Connection được keepalive nền, warm ở T−5 giây và warm-up chậm không được
+phép chặn deadline. Do đó có thể phân biệt rõ CPU chậm, scheduler thức dậy trễ và network response
+chậm thay vì nhìn một số `signal->send: 0 us` gây hiểu nhầm.
 
 ## 10. Benchmark và fork test
 

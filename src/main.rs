@@ -26,6 +26,9 @@ use open_sniper::{
         HealthLevel, LifecycleState, OpportunityStatus, StageTimings, Telemetry, TelemetryEvent,
     },
     tx::{SnipeCall, TransactionTemplate},
+    update::{self, UpgradeOptions},
+    v3_config::{V3CliOverrides, V3Config},
+    v3_runtime,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -60,6 +63,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check for or atomically install the latest verified release.
+    Upgrade {
+        /// Only report whether an update is available.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even when the installed version is already latest.
+        #[arg(long)]
+        force: bool,
+    },
     /// Verify all configured endpoints, contracts and wallet state.
     Setup,
     /// Decode and evaluate a saved sequencer feed fixture without broadcasting.
@@ -81,6 +93,43 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Base Uniswap V3 launch sniper (Flashblocks + preconf).
+    Snipe {
+        /// Target ERC-20 token address.
+        target: String,
+        /// Must be `base` for MVP.
+        #[arg(long, default_value = "base")]
+        chain: String,
+        /// Must be `v3` for MVP (`v4` reserved).
+        #[arg(long, default_value = "v3")]
+        protocol: String,
+        /// Buy amount in native Base USDC; overrides V3_BUY_AMOUNT_USDC.
+        #[arg(long, value_name = "USDC")]
+        buy_amount: Option<String>,
+        /// OpenSnipeV3Executor address; overrides V3_EXECUTOR.
+        #[arg(long, alias = "executor-address", value_name = "ADDRESS")]
+        executor: Option<String>,
+        /// Maximum total ETH fee for the snipe transaction; overrides V3_MAX_TX_FEE_WEI.
+        #[arg(long, value_name = "ETH")]
+        max_fee_eth: Option<String>,
+        /// Keep a capped bid only at or above this rank; overrides V3_TARGET_RANK (default 5).
+        #[arg(long, value_name = "RANK")]
+        target_rank: Option<usize>,
+        /// Stop and disconnect the paid atomic feed after this many seconds without a snipe.
+        #[arg(long, value_name = "SECONDS")]
+        watch_seconds: Option<u64>,
+        /// Opt into the configured launch-price/depth caps. By default the full buy amount is
+        /// simulated and submitted without rejecting self-caused price impact.
+        #[arg(long)]
+        strict_price_protection: bool,
+        /// Run an atomic buy/sell probe before the main buy. This improves sellability checks but
+        /// makes the main buy smaller than the configured gross amount and costs two extra swaps.
+        #[arg(long)]
+        sell_probe: bool,
+        /// Build, simulate and sign but never broadcast.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -94,9 +143,17 @@ async fn main() {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.verbose);
+    if let Some(Command::Upgrade { check, force }) = &cli.command {
+        return update::run(UpgradeOptions {
+            check: *check,
+            force: *force,
+        })
+        .await;
+    }
     let signer = LocalSigner::from_hex(load_private_key(cli.private_key_file.as_deref())?)?;
 
     match cli.command {
+        Some(Command::Upgrade { .. }) => unreachable!("upgrade handled before loading signer"),
         Some(Command::Setup) => {
             let config =
                 Config::load_with_overrides(cli.buy_amount.as_deref(), cli.executor.as_deref())?;
@@ -116,6 +173,32 @@ async fn run() -> Result<()> {
         }) => {
             let config = MintConfig::load(chain.as_deref(), quantity, max_price.as_deref())?;
             mint_runtime::run(config, &signer, parse_address(&collection)?, dry_run).await
+        }
+        Some(Command::Snipe {
+            target,
+            chain,
+            protocol,
+            buy_amount,
+            executor,
+            max_fee_eth,
+            target_rank,
+            watch_seconds,
+            strict_price_protection,
+            sell_probe,
+            dry_run,
+        }) => {
+            let config = V3Config::load(V3CliOverrides {
+                chain: Some(&chain),
+                protocol: Some(&protocol),
+                buy_amount: buy_amount.as_deref(),
+                executor: executor.as_deref(),
+                max_fee_eth: max_fee_eth.as_deref(),
+                target_rank,
+                watch_seconds,
+                strict_price_protection,
+                sell_probe,
+            })?;
+            v3_runtime::run(config, &signer, parse_address(&target)?, dry_run).await
         }
         None => {
             let config =
@@ -642,10 +725,12 @@ async fn snipe(
                         tx_hash: signed_hash,
                         accepted,
                         error,
+                        reference_kind: "sequencer_feed",
                         signal_to_request_start_us: elapsed_us(
                             signal_received_at,
                             response.started_at,
                         ),
+                        deadline_to_request_start_us: None,
                         request_us: elapsed_us(response.started_at, response.completed_at),
                         signal_to_response_us: elapsed_us(
                             signal_received_at,

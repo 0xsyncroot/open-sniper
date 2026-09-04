@@ -13,6 +13,8 @@ use crate::decoder::{DecodedTx, decode_transaction};
 pub struct MintFeedBatch {
     pub received_at: Instant,
     pub decoded_at: Instant,
+    /// L2 block number from Flashblocks `metadata.block_number` or `base.block_number`.
+    pub block_number: Option<u64>,
     pub transactions: Vec<DecodedTx>,
 }
 
@@ -30,13 +32,57 @@ struct Params {
 
 #[derive(Debug, Deserialize)]
 struct Flashblock {
+    #[serde(default)]
+    base: Option<BaseHeader>,
     diff: Diff,
+    #[serde(default)]
+    metadata: Option<Metadata>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BaseHeader {
+    #[serde(default)]
+    block_number: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Diff {
     #[serde(default)]
     transactions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Metadata {
+    #[serde(default)]
+    block_number: Option<serde_json::Value>,
+}
+
+fn parse_block_number(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(raw) => {
+            let raw = raw.strip_prefix("0x").unwrap_or(raw);
+            u64::from_str_radix(raw, 16)
+                .ok()
+                .or_else(|| raw.parse().ok())
+        }
+        _ => None,
+    }
+}
+
+fn flashblock_number(flashblock: &Flashblock) -> Option<u64> {
+    flashblock
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.block_number.as_ref())
+        .and_then(parse_block_number)
+        .or_else(|| {
+            flashblock
+                .base
+                .as_ref()
+                .and_then(|base| base.block_number.as_ref())
+                .and_then(parse_block_number)
+        })
 }
 
 /// Stream Base Flashblocks directly as raw RLP transactions. Flashblocks are
@@ -97,6 +143,7 @@ async fn consume(url: &str, sender: &mpsc::Sender<MintFeedBatch>) -> Result<()> 
             continue;
         };
         let flashblock = params.result;
+        let block_number = flashblock_number(&flashblock);
         let mut transactions = Vec::with_capacity(flashblock.diff.transactions.len());
         for encoded in flashblock.diff.transactions {
             let raw = hex::decode(encoded.strip_prefix("0x").unwrap_or(&encoded))
@@ -112,6 +159,7 @@ async fn consume(url: &str, sender: &mpsc::Sender<MintFeedBatch>) -> Result<()> 
             .send(MintFeedBatch {
                 received_at,
                 decoded_at,
+                block_number,
                 transactions,
             })
             .await

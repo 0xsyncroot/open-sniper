@@ -159,3 +159,43 @@ Binary cũng đã dry-run state thật trên Robinhood, Base và Shape. Không b
 Flashblocks WSS documented endpoint trả HTTP 405 từ host này; vì vậy activation feed benchmark yêu
 cầu `BASE_FLASHBLOCKS_WSS` của provider tương thích, còn scheduled `startTime` và preconf HTTP submit
 vẫn hoạt động với default.
+
+### Scheduled mint: bằng chứng từ hai giao dịch thật
+
+| Giao dịch Robinhood | encode+sign | trễ so với startTime | request→response | kết quả |
+|---|---:|---:|---:|---|
+| `0x5aa268…4850` paid | 158 µs | 664 ms | 359,664 ms | ID 1, tx index 11 |
+| `0xc8a944…bd67` free | 129 µs | 325 ms | 368,741 ms | ID 328, chậm 5 L2 block |
+
+Free mint có 109 bot transaction cùng collection trong block đầu, mỗi transaction mint 3 NFT, tạo
+ID 1–327. Phân tích telemetry + network chỉ ra scheduler v0.3.0 await cold warm-up ở T−750 ms; cold
+DNS/TCP/TLS lâu hơn cửa sổ này nên làm request thật đi muộn. v0.3.1 chuyển warm-up sang T−5 giây,
+keepalive 30 giây và không bao giờ await warm-up tại deadline. Test paused-clock chứng minh warm-up
+10 giây vẫn không làm deadline 5 giây trượt. Test này xác nhận invariant scheduler, không thay thế
+live inclusion benchmark.
+
+Đo connection trên đúng server production bằng:
+
+```bash
+cargo run --release --bin open-sniper-submit-bench -- 20
+```
+
+Benchmark dùng invalid raw payload, không broadcast transaction hợp lệ, và báo riêng cold handshake
+với warm response distribution.
+
+### Rerun v0.3.1 sau cải tiến
+
+Trên cùng host phát triển ngày 2026-08-14:
+
+| Case | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| SeaDrop full activation→signed, 20.000 vòng | 26,28 µs | 30,88 µs | 44,54 µs |
+| V4 decode→detect→signed, 20.000 vòng | 61,02 µs | 72,86 µs | 116,80 µs |
+| signed Nitro feed decode, 20 live blocks/152 tx | 141,91 µs | 187,36 µs | 187,36 µs |
+| warm sequencer invalid-submit response, feed bench | 247,91 ms | 251,17 ms | 251,17 ms |
+| warm sequencer response, 20-request connection bench | 246,15 ms | 249,05 ms | 249,05 ms |
+
+Cold connection đầu tiên của connection benchmark là `3.877,59 ms`; điều này trực tiếp xác nhận
+T−750 ms không đủ trên host này và T−5 giây là default hợp lý hơn. Hai benchmark warm độc lập hội tụ
+quanh 246–248 ms, còn toàn bộ local SeaDrop path chỉ 26,28 µs p50. Nút thắt hiện tại là placement và
+network, không phải decode/guard/sign.

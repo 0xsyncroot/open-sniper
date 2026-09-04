@@ -79,6 +79,19 @@ Nếu `startTime` đã nằm on-chain, tool chuẩn bị calldata/signing state 
 đúng HTTP/TLS connection; đến deadline local thì gửi raw transaction đã ký. Trường hợp này chạy trên
 Robinhood, Base và Shape, không cần feed phát hiện transaction.
 
+Từ v0.3.1 scheduler làm việc như sau:
+
+1. giữ pool HTTP/TLS sống bằng probe nền mỗi 30 giây trong lúc chờ;
+2. tăng idle lifetime của pool lên 10 phút;
+3. warm chính endpoint submit tại T−5 giây, đồng thời warm fallback nếu có;
+4. đến deadline luôn spawn `eth_sendRawTransaction` ngay, **không await warm-up** nếu DNS/TCP/TLS còn
+   chậm;
+5. chỉ sau khi request đã được spawn mới in console và enqueue telemetry.
+
+Các giá trị này đã có default production. Bình thường chỉ cần collection CA và key; không cần thêm
+`MINT_WARMUP_LEAD_MS` hoặc `MINT_KEEPALIVE_MS`. `MINT_TRIGGER_OFFSET_MS` là độ trễ chủ động sau
+`startTime`, mặc định `0`; tăng nó sẽ làm gửi muộn hơn và không có lợi cho FCFS.
+
 ### Creator bật public drop bằng transaction
 
 Tool nhận hai ABI chuẩn:
@@ -164,6 +177,17 @@ logs/open-sniper-mint.jsonl
 Writer chạy thread riêng; hot path chỉ gọi bounded `try_send`, queue đầy thì bỏ log. Không ghi private
 key hoặc signed raw transaction.
 
+Với scheduled mint, v3 telemetry phân biệt rõ:
+
+- `scheduled_deadline->submit-spawn`: CPU/scheduler handoff sau deadline;
+- `deadline_lateness_us`: process thực tế thức dậy muộn bao nhiêu so với unix `startTime`;
+- `scheduled_deadline->request`: lúc task HTTP thực sự bắt đầu;
+- `request_us`: thời gian request → response, không phải inclusion;
+- `warmup_us` và health của primary/fallback.
+
+Vì vậy output cũ `signal->send: 0 us` không còn che mất việc process đã trễ hàng trăm mili-giây trước
+khi tạo `signal_at`.
+
 Benchmark local:
 
 ```bash
@@ -189,6 +213,47 @@ Kết quả 20.000 vòng trên host phát triển ngày 2026-08-14:
 Như vậy decode/guard không phải nút thắt; network và sequencer ordering lớn hơn nhiều. Số này không
 bao gồm transit mạng và không phải cam kết inclusion.
 
+Benchmark trực tiếp connection submit (chỉ gửi raw payload rỗng để endpoint trả lỗi; không broadcast
+transaction hợp lệ):
+
+```bash
+cargo run --release --bin open-sniper-submit-bench -- 20
+```
+
+Nó tách `cold DNS+TCP+TLS+HTTP` khỏi phân phối response của connection đã warm. Kết quả phụ thuộc đúng
+host/region đang chạy, nên phải chạy lại trên EC2 production.
+
+Lần chạy v0.3.1 trên host phát triển hiện tại, 20 warm probes:
+
+| Case | min | p50 | p95 | p99 | mean |
+|---|---:|---:|---:|---:|---:|
+| cold DNS+TCP+TLS+HTTP | 3.877,59 ms | — | — | — | — |
+| warm response | 245,71 ms | 246,15 ms | 249,05 ms | 249,05 ms | 247,26 ms |
+
+Cold 3,88 giây giải thích vì sao warm ở T−750 ms trước đây không đủ. Default T−5 giây có khoảng đệm
+lớn hơn lần đo này, còn keepalive giúp các lần chạy bình thường không phải cold. Đây vẫn là latency
+host hiện tại; không dùng nó để dự đoán RTT của EC2 `us-east-2`.
+
+## 7. Hai mint Robinhood thật và lỗi scheduler đã tìm thấy
+
+Hai giao dịch ngày 2026-08-14 xác nhận ABI, exact on-chain price, signing, direct submission và receipt
+đều đúng, nhưng cũng chỉ ra v0.3.0 warm quá sát deadline:
+
+| Collection/tx | Deadline trễ | Request → response | Inclusion |
+|---|---:|---:|---|
+| paid `0x5aa268…4850` | 664 ms | 359,664 ms | block `0x227ab5b`, tx index 11, token ID 1 |
+| free `0xc8a944…bd67` | 325 ms | 368,741 ms | block `0x227800c`, token ID 328 |
+
+Ở free mint, block đầu tiên có 109 giao dịch cùng collection, tất cả mint quantity 3, tạo ID 1–327;
+giao dịch của tool vào sau 5 L2 block. CPU encode/sign chỉ 129 µs, nên ID 328 không do Rust math/sign
+chậm. Log thời gian và đo mạng xác nhận v0.3.0 sleep tới T−750 ms rồi await một cold connection mất
+khoảng 1,075 giây; chính nó làm lỡ deadline 325 ms.
+
+v0.3.1 loại bỏ await này khỏi deadline, thêm keepalive/T−5 warm và test deterministic
+`slow_warmup_never_blocks_submission_deadline`. Đây là sửa đúng nguyên nhân đã quan sát; cần một public
+mint cạnh tranh mới để đo inclusion end-to-end sau sửa, vì unit test/invalid probe không thể giả làm
+sequencer ordering thật.
+
 Live feed benchmark Base chỉ chạy khi có WSS provider tương thích:
 
 ```bash
@@ -196,7 +261,7 @@ BASE_FLASHBLOCKS_WSS=wss://... \
   cargo run --release --bin open-sniper-mint-feed-bench -- 20
 ```
 
-## 7. Ba dry-run mainnet đã xác nhận
+## 8. Ba dry-run mainnet đã xác nhận
 
 Ngày 2026-08-14, cùng binary đã preload/decode/sign nhưng không broadcast thành công:
 

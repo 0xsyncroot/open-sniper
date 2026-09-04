@@ -13,6 +13,12 @@ pub mod signer;
 pub mod submit;
 pub mod telemetry;
 pub mod tx;
+pub mod update;
+pub mod v3;
+pub mod v3_config;
+pub mod v3_feed;
+pub mod v3_risk;
+pub mod v3_runtime;
 pub mod v4;
 
 pub const ROBINHOOD_MAINNET_CHAIN_ID: u64 = 4663;

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 — 2026-09-04
+
+- Add Base Uniswap V3 launch sniper (`open-sniper snipe`) with `pendingLogs` + Flashblocks atomic
+  feed, local exact-input simulation, adaptive target-rank fees and `OpenSnipeV3Executor`.
+- Deploy and document Base executor `0x3218081b3010a1F89DEdF81BCe002A539cA5a148` and Vietnamese
+  V3 ops/audit guide in `docs/BASE_V3_SNIPE_VI.md`.
+- Add portable release binaries for Linux x86_64/ARM64, macOS Intel/Apple Silicon and Windows x64.
+- Link Linux releases statically with musl and the Windows MSVC C runtime statically.
+- Add `open-sniper upgrade`, including check-only, checksum verification, downloaded-binary validation,
+  downgrade protection and atomic replacement.
+- Add idempotent `install.sh` and `install.ps1` workflows for install, upgrade and uninstall while
+  preserving configuration, secrets and telemetry.
+- Add a tagged GitHub release workflow that builds on native macOS/Windows runners, checks Linux
+  static linkage and publishes per-asset SHA-256 files.
+- Rewrite README around installation from GitHub Releases, Base V3 and the normal operator workflow.
+
+## 0.3.1 — 2026-08-14
+
+- Keep scheduled-mint HTTP/TLS connections alive instead of letting the pool expire while waiting.
+- Move the exact endpoint warm-up to T−5 seconds and make it strictly non-blocking at deadline.
+- Measure scheduled-deadline lateness, deadline-to-request start and request/response time separately.
+- Add scheduler regression tests proving a slow warm-up cannot delay transaction submission.
+- Document the two Robinhood live mints and the production `us-east-2` deployment recommendation.
+- Document verified Robinhood Mainnet executor `0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585`
+  with its owner, PoolManager and wrapped-native binding.
+
 ## 0.3.0 — 2026-08-14
 
 - Add direct fully on-chain OpenSea SeaDrop public mint command.

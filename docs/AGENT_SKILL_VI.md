@@ -31,7 +31,10 @@ rồi extra directories. Nếu có một skill khác cùng tên, kiểm tra `ope
 
 ## 2. Chuẩn bị binary
 
-Build trước khi có launch/mint cần bắt:
+Máy production nên cài binary portable từ GitHub Release theo [README](../README.md), sau đó agent
+dùng `open-sniper` trong `PATH`. Không build trong cửa sổ launch/mint cần bắt.
+
+Nếu developer chủ động chạy từ source, build trước:
 
 ```bash
 make build
@@ -42,6 +45,15 @@ Agent tìm binary theo thứ tự:
 1. `OPEN_SNIPER_BIN`;
 2. `open-sniper` trong `PATH`;
 3. `./target/release/open-sniper` khi agent đang ở root repository.
+
+Kiểm tra/cập nhật bản cài không cần private key:
+
+```bash
+open-sniper upgrade --check
+open-sniper upgrade
+```
+
+Agent chỉ được thực hiện upgrade khi operator yêu cầu rõ và không có phiên snip/mint đang chạy.
 
 Nên cấu hình đường dẫn tuyệt đối trên server:
 
@@ -88,7 +100,7 @@ Các giá trị sau là public và có thể truyền qua prompt/config:
 
 ```text
 BUY_AMOUNT_ETH=0.10
-EXECUTOR_ADDRESS=0x...
+EXECUTOR_ADDRESS=0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585
 OPEN_SNIPER_BIN=/opt/open-sniper/open-sniper
 OPEN_SNIPER_KEY_FILE=/run/secrets/open-sniper.key
 ```
@@ -102,21 +114,24 @@ Chỉ kiểm tra cấu hình, không giao dịch:
 
 ```text
 Dùng $open-sniper kiểm tra setup Robinhood V4 với buy amount 0.10 ETH,
-executor 0x..., key đã provision tại OPEN_SNIPER_KEY_FILE. Không broadcast.
+executor `0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585`, key đã provision tại
+OPEN_SNIPER_KEY_FILE. Không broadcast.
 ```
 
 Chờ V4 launch nhưng không broadcast:
 
 ```text
 Dùng $open-sniper dry-run token 0x... trên Robinhood, buy amount 0.10 ETH,
-executor 0x.... Báo pool, hook, kết quả risk và timing; không broadcast.
+executor `0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585`. Báo pool, hook, kết quả risk và
+timing; không broadcast.
 ```
 
 Cho phép mua thật phải nói rõ `LIVE`:
 
 ```text
 Dùng $open-sniper chạy LIVE V4 snipe token 0x... trên Robinhood,
-maximum spend 0.10 ETH, executor 0x.... Theo dõi đến receipt và không tự retry.
+maximum spend 0.10 ETH, executor `0x723065f4303afE81eb8Ae9F5A87EF262a2fd7585`. Theo dõi đến
+receipt và không tự retry.
 ```
 
 OpenSea dry-run:
@@ -145,6 +160,11 @@ nhưng không được in key hay signed raw transaction.
 - `CONFIRMED`: báo receipt/block/gas và kết quả nhận được.
 - `REVERTED`: báo revert; không tự đổi nonce hoặc gửi lại.
 - `ERROR`: báo command đã redacted, lỗi và có/không có transaction được submit.
+
+Với scheduled mint, agent phải báo riêng `deadline lateness`, `deadline->request` và
+`request->response`; không gọi toàn bộ `request->response` là “thời gian gửi” hoặc “thời gian
+inclusion”. Keepalive và T−5 warm-up là tự động, agent không tự đổi các advanced env này nếu người dùng
+không yêu cầu benchmark/tuning.
 
 Telemetry nằm ở `logs/open-sniper.jsonl` và có thể dùng để chẩn đoán/tối ưu. Không suy ra giao dịch đã
 fill chỉ từ telemetry nếu chưa có receipt xác nhận.

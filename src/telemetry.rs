@@ -17,7 +17,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use alloy_primitives::{Address, B256, U256};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-const SCHEMA_VERSION: u8 = 2;
+const SCHEMA_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +121,10 @@ pub enum TelemetryEvent {
         accepted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        reference_kind: &'static str,
         signal_to_request_start_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_to_request_start_us: Option<u64>,
         request_us: u64,
         signal_to_response_us: u64,
     },
@@ -136,7 +139,18 @@ pub enum TelemetryEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         signed_tx_hash: Option<B256>,
         encode_sign_us: u64,
+        reference_kind: &'static str,
         signal_to_send_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_lateness_us: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warmup_us: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warmup_primary_healthy: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warmup_fallback_healthy: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warmup_completed_before_send: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -463,5 +477,32 @@ mod tests {
         assert!(json.contains("\"launch_source\":\"pons-v2\""));
         assert!(!json.contains("raw_transaction"));
         assert!(!json.contains("private_key"));
+    }
+
+    #[test]
+    fn serializes_scheduled_mint_deadline_metrics() {
+        let event = TelemetryEvent::Mint {
+            status: "submission_started",
+            chain: "robinhood",
+            collection: Address::with_last_byte(1),
+            quantity: 1,
+            unit_price: U256::from(100),
+            activation_tx_hash: None,
+            signed_tx_hash: Some(B256::with_last_byte(2)),
+            encode_sign_us: 129,
+            reference_kind: "scheduled_deadline",
+            signal_to_send_us: 17,
+            deadline_lateness_us: Some(23),
+            warmup_us: Some(1_500),
+            warmup_primary_healthy: Some(true),
+            warmup_fallback_healthy: None,
+            warmup_completed_before_send: Some(true),
+            reason: None,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"reference_kind\":\"scheduled_deadline\""));
+        assert!(json.contains("\"deadline_lateness_us\":23"));
+        assert!(json.contains("\"warmup_us\":1500"));
+        assert!(!json.contains("warmup_fallback_healthy"));
     }
 }

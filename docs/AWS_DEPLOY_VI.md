@@ -54,6 +54,14 @@ chạy ở agent/process khác để không chen vào hot task.
 Sau khi launch instance, phải chạy benchmark lại tại chính host đó. Kết quả từ probe bên ngoài chỉ
 dùng để chọn region ban đầu.
 
+```bash
+cargo run --release --bin open-sniper-submit-bench -- 20
+```
+
+Scheduled mint tự keepalive mỗi 30 giây và warm endpoint ở T−5 giây. Điều này loại cold connection
+khỏi deadline trong điều kiện bình thường, nhưng không thay thế việc đặt host ở `us-east-2`: keepalive
+không giảm propagation/FCFS latency giữa host và sequencer.
+
 ## Lưu source và build ở đâu
 
 Khuyến nghị:

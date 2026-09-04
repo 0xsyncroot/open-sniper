@@ -4,3 +4,8 @@
 /contracts/out/
 /logs/
 *.log
+.codegraph/
+.ssh/
+/ntrpy-mint/
+/unvault-mint/
+/we3-check/

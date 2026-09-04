@@ -39,6 +39,19 @@ pub struct SignedTransaction {
     pub nonce: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct V3SnipeCall {
+    pub pool: Address,
+    pub expected_token_out: Address,
+    pub amount_in: U256,
+    pub min_amount_out: U256,
+    pub sqrt_price_limit_x96: U256,
+    pub max_block_number: u64,
+    pub enable_sell_probe: bool,
+    pub sell_probe_bps: u16,
+    pub min_probe_return_bps: u16,
+}
+
 impl TransactionTemplate {
     pub fn sign_snipe(
         &self,
@@ -54,6 +67,22 @@ impl TransactionTemplate {
         }
         let data = encode_snipe(call);
         self.sign_call(signer, nonce, call.max_spend, &data)
+    }
+
+    pub fn sign_v3_snipe(
+        &self,
+        signer: &LocalSigner,
+        nonce: u64,
+        call: &V3SnipeCall,
+    ) -> Result<SignedTransaction> {
+        if call.amount_in > U256::from(u128::MAX)
+            || call.min_amount_out > U256::from(u128::MAX)
+            || call.sqrt_price_limit_x96 >= (U256::from(1_u8) << 160)
+        {
+            bail!("V3 executor call value exceeds Solidity field width");
+        }
+        let data = encode_v3_snipe(call);
+        self.sign_call(signer, nonce, U256::ZERO, &data)
     }
 
     /// Sign an arbitrary EIP-1559 contract call using the already prepared fee
@@ -129,6 +158,32 @@ pub fn encode_snipe(call: &SnipeCall) -> Vec<u8> {
     push_dynamic_bytes(&mut out, &call.buy_hook_data);
     push_dynamic_bytes(&mut out, &call.sell_hook_data);
     out
+}
+
+#[must_use]
+pub fn encode_v3_snipe(call: &V3SnipeCall) -> Vec<u8> {
+    let signature = "snipe(address,address,uint256,uint256,uint160,uint64,uint32)";
+    const HEAD_WORDS: usize = 7;
+    let mut out = Vec::with_capacity(4 + HEAD_WORDS * 32);
+    out.extend_from_slice(&keccak256(signature.as_bytes())[..4]);
+    push_address_word(&mut out, call.pool);
+    push_address_word(&mut out, call.expected_token_out);
+    push_word(&mut out, call.amount_in);
+    push_word(&mut out, call.min_amount_out);
+    push_word(&mut out, call.sqrt_price_limit_x96);
+    push_word(&mut out, U256::from(call.max_block_number));
+    let probe_config = if call.enable_sell_probe {
+        (u32::from(call.sell_probe_bps) << 16) | u32::from(call.min_probe_return_bps)
+    } else {
+        0
+    };
+    push_word(&mut out, U256::from(probe_config));
+    out
+}
+
+fn push_address_word(out: &mut Vec<u8>, address: Address) {
+    out.extend_from_slice(&[0_u8; 12]);
+    out.extend_from_slice(address.as_slice());
 }
 
 fn padded_dynamic_len(length: usize) -> usize {
@@ -302,6 +357,34 @@ mod tests {
             .unwrap();
         assert_eq!(signed.raw[0], 2);
         assert_eq!(signed.nonce, 9);
+        assert_eq!(signed.hash, keccak256(&signed.raw));
+    }
+
+    #[test]
+    fn locally_signs_v3_snipe() {
+        let signer = LocalSigner::from_hex(format!("{:064x}", 1)).unwrap();
+        let template = TransactionTemplate {
+            chain_id: 8453,
+            to: Address::with_last_byte(4),
+            gas_limit: 500_000,
+            max_fee_per_gas: 2_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+        };
+        let call = V3SnipeCall {
+            pool: Address::with_last_byte(5),
+            expected_token_out: Address::with_last_byte(6),
+            amount_in: U256::from(1_000_000_000_000_000_u64),
+            min_amount_out: U256::from(1),
+            sqrt_price_limit_x96: U256::from(4_295_128_740_u64),
+            max_block_number: 99,
+            enable_sell_probe: true,
+            sell_probe_bps: 50,
+            min_probe_return_bps: 9000,
+        };
+        let encoded = encode_v3_snipe(&call);
+        assert_eq!(encoded.len(), 4 + 7 * 32);
+        let signed = template.sign_v3_snipe(&signer, 1, &call).unwrap();
+        assert_eq!(signed.raw[0], 2);
         assert_eq!(signed.hash, keccak256(&signed.raw));
     }
 

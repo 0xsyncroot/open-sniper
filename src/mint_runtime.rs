@@ -1,12 +1,17 @@
 use std::{
     collections::HashSet,
+    future::Future,
     str::FromStr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_primitives::{Address, B256, U256, utils::format_ether};
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, sleep, sleep_until},
+};
 
 use crate::{
     config::DEFAULT_FEED_SIGNER,
@@ -33,6 +38,41 @@ struct SubmissionResources {
     fallback: Option<RpcClient>,
     receipt_rpc: RpcClient,
     telemetry: Telemetry,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WarmupMetrics {
+    elapsed_us: u64,
+    primary_healthy: bool,
+    fallback_healthy: Option<bool>,
+}
+
+#[derive(Debug)]
+struct SubmissionSignal {
+    reference_at: Instant,
+    reference_kind: &'static str,
+    deadline_lateness_us: Option<u64>,
+    warmup: Option<JoinHandle<WarmupMetrics>>,
+}
+
+impl SubmissionSignal {
+    fn immediate(reference_at: Instant, reference_kind: &'static str) -> Self {
+        Self {
+            reference_at,
+            reference_kind,
+            deadline_lateness_us: None,
+            warmup: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MintTiming {
+    reference_kind: &'static str,
+    signal_to_send_us: u64,
+    deadline_lateness_us: Option<u64>,
+    warmup: Option<WarmupMetrics>,
+    warmup_completed_before_send: Option<bool>,
 }
 
 pub async fn run(
@@ -139,7 +179,13 @@ pub async fn run(
                 collection,
                 &prepared,
                 None,
-                prepared.encode_sign_us,
+                MintTiming {
+                    reference_kind: "dry_run",
+                    signal_to_send_us: 0,
+                    deadline_lateness_us: None,
+                    warmup: None,
+                    warmup_completed_before_send: None,
+                },
             );
             println!(
                 "DRY RUN: signed {} and did not broadcast",
@@ -147,7 +193,7 @@ pub async fn run(
             );
             return Ok(());
         }
-        if !state.drop.active_at(now) {
+        let signal = if !state.drop.active_at(now) {
             println!(
                 "WAITING: public mint starts at unix {}",
                 state.drop.start_time
@@ -156,17 +202,21 @@ pub async fn run(
                 config.chain,
                 state.drop.start_time,
                 config.trigger_offset,
+                config.warmup_lead,
+                config.keepalive_interval,
                 &submit,
+                fallback.as_ref(),
             )
-            .await?;
-        }
-        let signal_at = Instant::now();
+            .await?
+        } else {
+            SubmissionSignal::immediate(Instant::now(), "ready_state")
+        };
         return broadcast_and_report(
             &config,
             collection,
             prepared,
             None,
-            signal_at,
+            signal,
             SubmissionResources {
                 primary: submit,
                 fallback,
@@ -233,7 +283,13 @@ pub async fn run(
                     collection,
                     &prepared,
                     Some(detected.transaction_hash),
-                    micros(signal_at, Instant::now()),
+                    MintTiming {
+                        reference_kind: "activation_signal",
+                        signal_to_send_us: micros(signal_at, Instant::now()),
+                        deadline_lateness_us: None,
+                        warmup: None,
+                        warmup_completed_before_send: None,
+                    },
                 );
                 println!(
                     "DETECTED: public drop activation {}",
@@ -257,7 +313,7 @@ pub async fn run(
                 collection,
                 prepared,
                 Some(detected),
-                signal_at,
+                SubmissionSignal::immediate(signal_at, "activation_signal"),
                 SubmissionResources {
                     primary: submit,
                     fallback,
@@ -297,7 +353,7 @@ async fn broadcast_and_report(
     collection: Address,
     prepared: PreparedMint,
     activation: Option<DetectedDrop>,
-    signal_at: Instant,
+    mut signal: SubmissionSignal,
     resources: SubmissionResources,
 ) -> Result<()> {
     // Keep this boundary free of console/file I/O. submit_async spawns the warm
@@ -308,7 +364,33 @@ async fn broadcast_and_report(
         resources.primary,
         resources.fallback,
     );
-    let signal_to_send_us = micros(signal_at, send_at);
+    let signal_to_send_us = micros(signal.reference_at, send_at);
+    let (warmup, warmup_completed_before_send) = match signal.warmup.take() {
+        Some(handle) if handle.is_finished() => (handle.await.ok(), Some(true)),
+        Some(handle) => {
+            let telemetry = resources.telemetry.clone();
+            tokio::spawn(async move {
+                if let Ok(metrics) = handle.await {
+                    telemetry.try_record(TelemetryEvent::Health {
+                        component: "mint_submission_warmup",
+                        level: if metrics.primary_healthy {
+                            crate::telemetry::HealthLevel::Info
+                        } else {
+                            crate::telemetry::HealthLevel::Warn
+                        },
+                        message: format!(
+                            "completed after send: {} us; primary healthy: {}; fallback healthy: {:?}",
+                            metrics.elapsed_us,
+                            metrics.primary_healthy,
+                            metrics.fallback_healthy
+                        ),
+                    });
+                }
+            });
+            (None, Some(false))
+        }
+        None => (None, None),
+    };
     record_mint(
         &resources.telemetry,
         "submission_started",
@@ -316,30 +398,57 @@ async fn broadcast_and_report(
         collection,
         &prepared,
         activation.as_ref().map(|value| value.transaction_hash),
-        signal_to_send_us,
+        MintTiming {
+            reference_kind: signal.reference_kind,
+            signal_to_send_us,
+            deadline_lateness_us: signal.deadline_lateness_us,
+            warmup,
+            warmup_completed_before_send,
+        },
     );
     println!("SUBMITTING: {}", prepared.signed.hash);
     println!("encode+sign: {} us", prepared.encode_sign_us);
-    println!("signal->send: {signal_to_send_us} us");
+    println!(
+        "{}->submit-spawn: {signal_to_send_us} us",
+        signal.reference_kind
+    );
+    if let Some(lateness) = signal.deadline_lateness_us {
+        println!("deadline lateness: {lateness} us");
+    }
+    match (warmup, warmup_completed_before_send) {
+        (Some(metrics), _) => println!(
+            "warm-up: {} us (primary: {}, fallback: {:?})",
+            metrics.elapsed_us, metrics.primary_healthy, metrics.fallback_healthy
+        ),
+        (None, Some(false)) => {
+            println!("warm-up: still in progress at deadline (send not blocked)")
+        }
+        _ => {}
+    }
 
     let mut accepted = false;
     while let Some(response) = submission.responses.recv().await {
         let request_us = micros(response.started_at, response.completed_at);
+        let reference_to_request_start_us = micros(signal.reference_at, response.started_at);
         resources.telemetry.try_record(TelemetryEvent::Submission {
             endpoint: response.endpoint.clone(),
             tx_hash: prepared.signed.hash,
             accepted: response.result.is_ok(),
             error: response.result.as_ref().err().map(ToString::to_string),
-            signal_to_request_start_us: micros(signal_at, response.started_at),
+            reference_kind: signal.reference_kind,
+            signal_to_request_start_us: reference_to_request_start_us,
+            deadline_to_request_start_us: signal
+                .deadline_lateness_us
+                .map(|_| reference_to_request_start_us),
             request_us,
-            signal_to_response_us: micros(signal_at, response.completed_at),
+            signal_to_response_us: micros(signal.reference_at, response.completed_at),
         });
         match response.result {
             Ok(hash) => {
                 accepted = true;
                 println!(
-                    "SUBMITTED: {hash} via {} ({request_us} us)",
-                    response.endpoint
+                    "SUBMITTED: {hash} via {} ({}->request: {} us, request->response: {request_us} us)",
+                    response.endpoint, signal.reference_kind, reference_to_request_start_us
                 );
             }
             Err(error) => println!("SUBMISSION REJECTED by {}: {error}", response.endpoint),
@@ -416,6 +525,7 @@ fn spawn_feed(config: &MintConfig, telemetry: Telemetry) -> Result<mpsc::Receive
                     let batch = MintFeedBatch {
                         received_at: block.received_at,
                         decoded_at: block.decoded_at,
+                        block_number: Some(block.sequence),
                         transactions: block.transactions,
                     };
                     if sender.send(batch).await.is_err() {
@@ -442,26 +552,124 @@ async fn wait_until_start(
     chain: MintChain,
     start_time: u64,
     offset: Duration,
+    warmup_lead: Duration,
+    keepalive_interval: Duration,
     submit: &RpcClient,
-) -> Result<()> {
+    fallback: Option<&RpcClient>,
+) -> Result<SubmissionSignal> {
     let target_ms = start_time
         .saturating_mul(1_000)
         .saturating_add(u64::try_from(offset.as_millis()).unwrap_or(u64::MAX));
     let now_ms = unix_millis();
-    if target_ms > now_ms.saturating_add(750) {
-        sleep(Duration::from_millis(target_ms - now_ms - 750)).await;
+    let until_deadline = Duration::from_millis(target_ms.saturating_sub(now_ms));
+    let reference_at = Instant::now() + until_deadline;
+    let deadline = TokioInstant::now() + until_deadline;
+    let warm_at = deadline
+        .checked_sub(warmup_lead)
+        .unwrap_or_else(TokioInstant::now)
+        .max(TokioInstant::now());
+
+    let keepalive = tokio::spawn(keepalive_until(
+        chain,
+        warm_at,
+        keepalive_interval,
+        submit.clone(),
+        fallback.cloned(),
+    ));
+    let warm_primary = submit.clone();
+    let warm_fallback = fallback.cloned();
+    let warmup = start_warmup_and_wait(warm_at, deadline, async move {
+        warm_submission_connections(chain, &warm_primary, warm_fallback.as_ref()).await
+    })
+    .await;
+    keepalive.abort();
+
+    Ok(SubmissionSignal {
+        reference_at,
+        reference_kind: "scheduled_deadline",
+        deadline_lateness_us: Some(unix_micros().saturating_sub(target_ms.saturating_mul(1_000))),
+        warmup: Some(warmup),
+    })
+}
+
+async fn start_warmup_and_wait<F, T>(
+    warm_at: TokioInstant,
+    deadline: TokioInstant,
+    warmup: F,
+) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    sleep_until(warm_at).await;
+    let handle = tokio::spawn(warmup);
+    // Crucially, wait only for the deadline. A slow DNS/TCP/TLS probe remains
+    // concurrent and can never postpone spawning eth_sendRawTransaction.
+    sleep_until(deadline).await;
+    handle
+}
+
+async fn keepalive_until(
+    chain: MintChain,
+    stop_at: TokioInstant,
+    period: Duration,
+    primary: RpcClient,
+    fallback: Option<RpcClient>,
+) {
+    let first_tick = TokioInstant::now() + period;
+    if first_tick >= stop_at {
+        sleep_until(stop_at).await;
+        return;
     }
-    // Warm the exact HTTP/TLS pool shortly before the deadline.
+    let mut ticker = interval_at(first_tick, period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = sleep_until(stop_at) => return,
+            _ = ticker.tick() => {
+                // Health failures are intentionally ignored here: the exact T-N
+                // warm-up and final send still run, and neither waits on logging.
+                let _ = probe_connections(chain, &primary, fallback.as_ref()).await;
+            }
+        }
+    }
+}
+
+async fn warm_submission_connections(
+    chain: MintChain,
+    primary: &RpcClient,
+    fallback: Option<&RpcClient>,
+) -> WarmupMetrics {
+    let started_at = Instant::now();
+    let (primary_result, fallback_result) = probe_connections(chain, primary, fallback).await;
+    WarmupMetrics {
+        elapsed_us: micros(started_at, Instant::now()),
+        primary_healthy: primary_result,
+        fallback_healthy: fallback_result,
+    }
+}
+
+async fn probe_connections(
+    chain: MintChain,
+    primary: &RpcClient,
+    fallback: Option<&RpcClient>,
+) -> (bool, Option<bool>) {
+    let primary_probe = probe_submission_connection(chain, primary);
+    let fallback_probe = async {
+        match fallback {
+            Some(client) => Some(probe_submission_connection(chain, client).await),
+            None => None,
+        }
+    };
+    tokio::join!(primary_probe, fallback_probe)
+}
+
+async fn probe_submission_connection(chain: MintChain, client: &RpcClient) -> bool {
     if chain == MintChain::Robinhood {
-        submit.verify_submission_endpoint().await?;
+        client.verify_submission_endpoint().await.is_ok()
     } else {
-        submit.chain_id().await?;
+        client.verify_chain(chain.chain_id()).await.is_ok()
     }
-    let now_ms = unix_millis();
-    if target_ms > now_ms {
-        sleep(Duration::from_millis(target_ms - now_ms)).await;
-    }
-    Ok(())
 }
 
 fn print_state(state: &MintState, quantity: u64) -> Result<()> {
@@ -494,7 +702,7 @@ fn record_mint(
     collection: Address,
     prepared: &PreparedMint,
     activation_tx_hash: Option<B256>,
-    signal_to_send_us: u64,
+    timing: MintTiming,
 ) {
     telemetry.try_record(TelemetryEvent::Mint {
         status,
@@ -505,7 +713,13 @@ fn record_mint(
         activation_tx_hash,
         signed_tx_hash: Some(prepared.signed.hash),
         encode_sign_us: prepared.encode_sign_us,
-        signal_to_send_us,
+        reference_kind: timing.reference_kind,
+        signal_to_send_us: timing.signal_to_send_us,
+        deadline_lateness_us: timing.deadline_lateness_us,
+        warmup_us: timing.warmup.map(|value| value.elapsed_us),
+        warmup_primary_healthy: timing.warmup.map(|value| value.primary_healthy),
+        warmup_fallback_healthy: timing.warmup.and_then(|value| value.fallback_healthy),
+        warmup_completed_before_send: timing.warmup_completed_before_send,
         reason: None,
     });
 }
@@ -527,6 +741,49 @@ fn unix_millis() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+fn unix_micros() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 fn micros(start: Instant, end: Instant) -> u64 {
     u64::try_from(end.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_warmup_never_blocks_submission_deadline() {
+        let now = TokioInstant::now();
+        let warm_at = now + Duration::from_secs(4);
+        let deadline = now + Duration::from_secs(5);
+        let handle = start_warmup_and_wait(warm_at, deadline, async {
+            sleep(Duration::from_secs(10)).await;
+            7_u8
+        })
+        .await;
+
+        assert_eq!(TokioInstant::now(), deadline);
+        assert!(!handle.is_finished());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_warmup_is_available_before_deadline() {
+        let now = TokioInstant::now();
+        let warm_at = now + Duration::from_secs(4);
+        let deadline = now + Duration::from_secs(5);
+        let handle = start_warmup_and_wait(warm_at, deadline, async { 11_u8 }).await;
+
+        assert_eq!(TokioInstant::now(), deadline);
+        assert!(handle.is_finished());
+        assert_eq!(handle.await.unwrap(), 11);
+    }
 }

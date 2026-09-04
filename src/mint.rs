@@ -128,6 +128,8 @@ pub struct MintConfig {
     pub fee_recipient: Option<Address>,
     pub allow_unknown_collection: bool,
     pub trigger_offset: Duration,
+    pub warmup_lead: Duration,
+    pub keepalive_interval: Duration,
     pub request_timeout: Duration,
     pub telemetry_file: PathBuf,
     pub telemetry_capacity: usize,
@@ -164,6 +166,14 @@ impl MintConfig {
             bail!("MINT_GAS_LIMIT must be greater than zero");
         }
         let trigger_offset_ms = optional_parse("MINT_TRIGGER_OFFSET_MS")?.unwrap_or(0_u64);
+        let warmup_lead_ms = optional_parse("MINT_WARMUP_LEAD_MS")?.unwrap_or(5_000_u64);
+        let keepalive_interval_ms = optional_parse("MINT_KEEPALIVE_MS")?.unwrap_or(30_000_u64);
+        if warmup_lead_ms == 0 {
+            bail!("MINT_WARMUP_LEAD_MS must be greater than zero");
+        }
+        if keepalive_interval_ms < 1_000 {
+            bail!("MINT_KEEPALIVE_MS must be at least 1000");
+        }
         Ok(Self {
             chain,
             rpc_url: optional("MINT_RPC_URL").unwrap_or_else(|| chain.default_rpc().into()),
@@ -182,6 +192,8 @@ impl MintConfig {
             allow_unknown_collection: optional_parse("MINT_ALLOW_UNKNOWN_COLLECTION")?
                 .unwrap_or(false),
             trigger_offset: Duration::from_millis(trigger_offset_ms),
+            warmup_lead: Duration::from_millis(warmup_lead_ms),
+            keepalive_interval: Duration::from_millis(keepalive_interval_ms),
             request_timeout: Duration::from_millis(
                 optional_parse("MINT_RPC_TIMEOUT_MS")?.unwrap_or(5_000),
             ),
